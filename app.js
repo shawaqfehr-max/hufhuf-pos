@@ -166,7 +166,7 @@ function keypadHTML(okText) {
       <button class="btn-primary btn-big" style="margin-top:10px">${esc(okText)}</button>
     </form>`;
 }
-function bindKeypad(root, onSubmit) {
+function bindKeypad(root, onSubmit, autofocus = true) {
   const form = root.querySelector('.pin-form');
   const input = form.querySelector('.pin-input');
   input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, ''); });
@@ -174,7 +174,7 @@ function bindKeypad(root, onSubmit) {
     e.preventDefault();
     onSubmit(input.value, () => { input.value = ''; input.focus(); });
   });
-  setTimeout(() => input.focus(), 50);
+  if (autofocus) setTimeout(() => input.focus(), 50);
   return input;
 }
 async function checkPin(user, pin) {
@@ -246,14 +246,15 @@ function renderSetup() {
 }
 
 /* ---------- login ---------- */
-function renderLogin(selectedId) {
+// The person picks their name, then types their PIN. Nothing is pre-selected.
+function renderLogin() {
   S.screen = 'login'; S.user = null;
   const users = S.users.filter(u => u.active);
-  let sel = selectedId || (users.length === 1 ? users[0].id : null);
-  const shiftNote = S.shift ? `<p class="muted">في شفت مفتوح لـ <b>${esc(S.shift.userName)}</b> من ${tm(S.shift.openedAt)}</p>` : '';
+  let sel = null;
+  const shiftNote = S.shift ? `<p class="muted">في شفت مفتوح من ${tm(S.shift.openedAt)}</p>` : '';
   $('#app').innerHTML = `<div class="center"><div class="card" id="login">
-    <div class="brand">${brandName()}<small>مين بيشتغل؟</small></div>${shiftNote}
-    <div class="user-pick">${users.map(u => `<button data-user="${u.id}" aria-pressed="${u.id === sel}">${esc(u.name)}</button>`).join('')}</div>
+    <div class="brand">${brandName()}<small>اختار اسمك</small></div>${shiftNote}
+    <div class="user-pick">${users.map(u => `<button data-user="${u.id}" aria-pressed="false">${esc(u.name)}</button>`).join('')}</div>
     ${keypadHTML('دخول')}
   </div></div>`;
   const card = $('#login');
@@ -262,6 +263,7 @@ function renderLogin(selectedId) {
     const b = e.target.closest('[data-user]'); if (!b) return;
     sel = b.dataset.user;
     card.querySelectorAll('[data-user]').forEach(x => x.setAttribute('aria-pressed', x.dataset.user === sel));
+    pinInput.value = '';
     pinInput.focus(); // tapping a name opens the phone's number pad straight away
   });
   pinInput = bindKeypad(card, async (pin, reset) => {
@@ -270,48 +272,46 @@ function renderLogin(selectedId) {
     if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }
     S.user = u;
     await db.putMany([logEvent('login')]);
-    afterLogin();
-  });
+    renderPOS();
+  }, false);
 }
 
-function afterLogin() {
-  if (S.shift && S.shift.userId !== S.user.id && S.user.role !== 'owner') {
-    $('#app').innerHTML = `<div class="center"><div class="card">
-      <div class="brand">${brandName()}</div>
-      <p>في شفت مفتوح لـ <b>${esc(S.shift.userName)}</b>. لازم يتسكر قبل ما تفتح شفتك، أو يدخل المالك.</p>
-      <button class="btn-big" id="back">رجوع</button></div></div>`;
-    $('#back').onclick = () => renderLogin();
-    return;
-  }
-  if (!S.shift) renderOpenShift(); else renderPOS();
-}
-
-/* ---------- open shift ---------- */
-async function renderOpenShift() {
-  S.screen = 'open';
+/* ---------- open shift: a button after login, not forced ---------- */
+async function openShiftModal() {
+  if (S.shift) { openShift(); return; }
   const shifts = (await db.all('shifts')).filter(s => s.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt));
   const last = shifts[0];
-  $('#app').innerHTML = `<div class="center"><form class="card" id="open">
-    <div class="brand">${brandName()}<small>أهلاً ${esc(S.user.name)}</small></div>
-    <h3>فتح شفت</h3>
-    <label>كم في الدرج هلأ؟ (فكة البداية)</label>
-    <input name="float" inputmode="decimal" class="num" placeholder="0.000" autofocus autocomplete="off">
-    ${last ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
-    <p class="warn" hidden></p>
-    <button class="btn-primary btn-big" style="margin-top:14px">افتح الشفت</button>
-    <button type="button" class="btn-ghost btn-big" id="out">خروج</button>
-  </form></div>`;
-  $('#out').onclick = () => renderLogin();
-  $('#open').addEventListener('submit', async e => {
-    e.preventDefault();
-    const v = e.target.float.value.trim();
-    const f = v === '' ? 0 : parseJOD(v);
-    if (f === null) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = 'اكتب المبلغ بالدينار، مثلاً 20 أو 15.500'; return; }
-    const shift = { id: uuid(), userId: S.user.id, userName: S.user.name, openedAt: nowISO(), openingFils: f, closedAt: null };
-    S.shift = shift;
-    await db.putMany([{ store: 'shifts', value: shift }, logEvent('shift_open', { openingFils: f })]);
-    renderPOS();
+  return new Promise(resolve => {
+    let opened = false;
+    const back = openModal(`<h2>فتح شفت ${closeBtn}</h2>
+      <form id="open">
+        <label>كم في الدرج هلأ؟ (فكة البداية)</label>
+        <input name="float" inputmode="decimal" class="num" placeholder="0.000" autofocus autocomplete="off">
+        ${last ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
+        <p class="warn" hidden></p>
+        <button class="btn-primary btn-big" style="margin-top:14px">افتح الشفت</button>
+      </form>`, m => {
+      m.querySelector('#open').addEventListener('submit', async e => {
+        e.preventDefault();
+        const v = e.target.float.value.trim();
+        const f = v === '' ? 0 : parseJOD(v);
+        if (f === null) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = 'اكتب المبلغ بالدينار، مثلاً 20 أو 15.500'; return; }
+        const shift = { id: uuid(), userId: S.user.id, userName: S.user.name, openedAt: nowISO(), openingFils: f, closedAt: null };
+        S.shift = shift;
+        await db.putMany([{ store: 'shifts', value: shift }, logEvent('shift_open', { openingFils: f })]);
+        opened = true;
+        closeModal(back);
+        renderTopbar();
+        toast('انفتح الشفت');
+      });
+    });
+    back._onClose = () => resolve(opened);
   });
+}
+// Selling, collecting debts and invoices need an open shift; offer to open one.
+async function needShift() {
+  if (S.shift) return true;
+  return (await openShiftModal()) === true;
 }
 
 /* ---------- POS ---------- */
@@ -321,16 +321,7 @@ const cartTotal = () => S.cart.reduce((t, l) => t + l.qty * l.unitFils, 0);
 function renderPOS() {
   S.screen = 'pos';
   $('#app').innerHTML = `<div class="pos">
-    <header class="topbar">
-      <span class="brand" style="color:#fff;font-size:1.3rem">${brandName()}</span>
-      <span class="net ${navigator.onLine ? '' : 'off'}" title="${navigator.onLine ? 'متصل' : 'بدون إنترنت، البيع شغال'}"></span>
-      <span class="who">${esc(S.user.name)}<br>شفت من ${tm(S.shift.openedAt)}</span>
-      <span class="spacer"></span>
-      <button data-act="sales">الفواتير</button>
-      <button data-act="shift">الشفت</button>
-      <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
-      <button data-act="lock" class="logout" aria-label="تسجيل خروج" title="تسجيل خروج">${ICON_LOGOUT}<span class="lbl">خروج</span></button>
-    </header>
+    <header class="topbar" id="topbar"></header>
     <div class="main">
       <section class="catalog">
         <div class="searchbar">
@@ -344,8 +335,22 @@ function renderPOS() {
     </div>
   </div>`;
   $('#q').addEventListener('input', e => { S.q = e.target.value; renderGrid(); });
+  renderTopbar();
   renderGrid();
   renderCart();
+}
+
+function renderTopbar() {
+  const bar = $('#topbar'); if (!bar) return;
+  bar.innerHTML = `
+    <span class="brand" style="color:#fff;font-size:1.3rem">${brandName()}</span>
+    <span class="net ${navigator.onLine ? '' : 'off'}" title="${navigator.onLine ? 'متصل' : 'بدون إنترنت، البيع شغال'}"></span>
+    <span class="who">${esc(S.user.name)}<br>${S.shift ? `شفت من ${tm(S.shift.openedAt)}` : 'ما في شفت مفتوح'}</span>
+    <span class="spacer"></span>
+    ${S.shift ? `<button data-act="sales">الفواتير</button><button data-act="shift">الشفت</button>`
+      : '<button data-act="openShift" class="btn-primary">فتح شفت</button>'}
+    <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
+    <button data-act="lock" class="logout" aria-label="تسجيل خروج" title="تسجيل خروج">${ICON_LOGOUT}<span class="lbl">خروج</span></button>`;
 }
 
 function renderGrid() {
@@ -427,9 +432,10 @@ const actions = {
   },
   clear: async () => { if (await confirmModal('تفريغ الطلب', 'بدك تمسح كل الأصناف من الطلب؟', 'تفريغ', true)) { S.cart = []; renderCart(); } },
   toggleCart: () => { S.cartOpen = !S.cartOpen; renderCart(); },
-  pay: () => openPayment(),
+  pay: async () => { if (await needShift()) openPayment(); },
   sales: () => openSales(),
   shift: () => openShift(),
+  openShift: () => openShiftModal(),
   admin: async () => { if (await requireOwner('دخول الإعدادات')) openAdmin(); },
   lock: () => { S.cart = []; renderLogin(); },
   camera: () => openScanner(code => handleScan(code)),
@@ -727,7 +733,7 @@ async function openSales() {
       const v = voided.get(s.id);
       return `<div class="item ${v ? 'void' : ''}">
         <div class="row"><b>#${s.no}</b><span class="muted">${tm(s.at)}</span><span>${METHOD_NAME[s.method]}${s.customerName ? ` · ${esc(s.customerName)}` : ''}</span><b class="num" style="text-align:end">${fmt(s.totalFils)}</b></div>
-        <div class="muted" style="font-size:.85rem">${s.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')}</div>
+        <div class="muted" style="font-size:.85rem">${s.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · <b>${esc(s.userName)}</b></div>
         ${v ? `<div class="warn" style="text-decoration:none">ملغاة: ${esc(v.reason)} (${esc(v.userName)})</div>` : `<div class="row" style="margin-top:6px">
           ${s.kind === 'sale' ? `<button data-wa="${s.id}">وصل واتساب</button>` : ''}
           <button class="btn-bad" data-void="${s.id}">إلغاء</button></div>`}
@@ -836,7 +842,7 @@ function showClosed(shift) {
     <div class="kv"><span>عدّ الدرج</span><span class="num">${fmt(shift.countedFils)}</span>
     <span><b>الفرق</b></span><span class="num"><b>${fmt(shift.diffFils)}</b></span></div>
     <button class="btn-primary btn-big" id="ok">تمام</button></div></div>`;
-  $('#ok').onclick = () => renderLogin();
+  $('#ok').onclick = () => renderPOS(); // stays logged in, with no shift open
 }
 
 /* ---------- admin (owner) ---------- */
@@ -1063,7 +1069,7 @@ async function adminCustomers(body) {
     }
     const cb = e.target.closest('[data-col]');
     if (!cb) return;
-    if (!S.shift) { toast('التحصيل بده شفت مفتوح', true); return; }
+    if (!(await needShift())) return;
     const c = S.customers.find(x => x.id === cb.dataset.col);
     const bal = await customerBalance(c.id);
     const fils = await promptModal({ title: `تحصيل من ${c.name}`, label: `عليه ${fmt(bal)} د.أ. كم دفع؟`, kind: 'money', value: fmt(bal) });
