@@ -1,0 +1,1140 @@
+// HUFHUF cashier, phase 1: menu, cashier, payments, shifts.
+// Money is always integer fils (1 JOD = 1000 fils). Sales are never edited or deleted;
+// a cancel is a separate void record.
+import * as db from './db.js';
+import { SEED_PRODUCTS } from './seed.js';
+
+let SHOP = { name: 'هُفهف', cliq: '', footer: 'شكراً لزيارتكم' }; // owner can change these in Settings
+const brandName = () => esc(SHOP.name);
+// Door with an arrow leaving it; drawn for RTL so the arrow points out toward the left.
+const ICON_LOGOUT = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 16l-4-4 4-4"/><path d="M6 12h10"/></svg>`;
+const ICON_SETTINGS = `<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>`;
+const CATEGORIES = [
+  { id: 'tobacco', name: 'دخان' },
+  { id: 'tobacco_loose', name: 'فرط' },
+  { id: 'hot', name: 'ساخن' },
+  { id: 'cold', name: 'بارد' },
+  { id: 'snacks', name: 'سناكات' },
+  { id: 'other', name: 'أخرى' },
+  { id: 'all', name: 'الكل' },
+];
+const DEPT_OF = c => (c === 'tobacco' || c === 'tobacco_loose') ? 'tobacco' : 'goods';
+const SUGAR = ['سكر عادي', 'سكر وسط', 'سكر خفيف', 'بدون سكر'];
+const METHOD_NAME = { cash: 'كاش', cliq: 'كليك', credit: 'دين', split: 'مختلط', gift: 'هدية' };
+const STATUS_NAME = {
+  confirmed: 'مؤكد', review_variant_price: 'السعر بحاجة مراجعة', variable_price: 'سعر متغير',
+  inactive_planned: 'موقوف (مخطط)', inactive: 'موقوف',
+};
+
+const S = {
+  user: null, shift: null, products: [], users: [], customers: [],
+  cart: [], cat: 'tobacco', q: '', cartOpen: false, screen: 'boot',
+};
+
+/* ---------- helpers ---------- */
+const $ = sel => document.querySelector(sel);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
+  : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = crypto.getRandomValues(new Uint8Array(1))[0] & 15;
+    return (c === 'x' ? r : (r & 3) | 8).toString(16);
+  }));
+const nowISO = () => new Date().toISOString();
+
+export function fmt(fils) {
+  const sign = fils < 0 ? '-' : '';
+  const a = Math.abs(fils);
+  return `${sign}${Math.floor(a / 1000)}.${String(a % 1000).padStart(3, '0')}`;
+}
+export function parseJOD(input) {
+  let s = String(input ?? '').trim()
+    .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+    .replace(/[٫,]/g, '.');
+  if (!s || s === '.' || !/^\d*(\.\d{0,3})?$/.test(s)) return null;
+  const [a, b = ''] = s.split('.');
+  return parseInt(a || '0', 10) * 1000 + parseInt((b + '000').slice(0, 3), 10);
+}
+const timeFmt = new Intl.DateTimeFormat('ar-JO-u-nu-latn', { timeZone: 'Asia/Amman', hour: '2-digit', minute: '2-digit' });
+const dateTimeFmt = new Intl.DateTimeFormat('ar-JO-u-nu-latn', { timeZone: 'Asia/Amman', dateStyle: 'medium', timeStyle: 'short' });
+const tm = iso => timeFmt.format(new Date(iso));
+const dtm = iso => dateTimeFmt.format(new Date(iso));
+
+async function sha256(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+const hashPin = (salt, pin) => sha256(`${salt}:${pin}`);
+
+let toastTimer;
+function toast(msg, bad = false) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'show' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, 2600);
+}
+
+function logEvent(type, data = {}) {
+  return {
+    store: 'events',
+    value: { id: uuid(), at: nowISO(), type, shiftId: S.shift?.id ?? null, userId: S.user?.id ?? null, userName: S.user?.name ?? null, data },
+  };
+}
+
+/* ---------- modals (stacked) ---------- */
+function openModal(html, onMount) {
+  const back = document.createElement('div');
+  back.className = 'modal-back';
+  back.innerHTML = `<div class="modal" role="dialog" aria-modal="true">${html}</div>`;
+  $('#modal-root').appendChild(back);
+  const m = back.querySelector('.modal');
+  m.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeModal(back); });
+  onMount?.(m, back);
+  const first = m.querySelector('[autofocus]');
+  if (first) setTimeout(() => first.focus(), 30);
+  return back;
+}
+function closeModal(back) {
+  const root = $('#modal-root');
+  (back || root.lastElementChild)?.remove();
+  back?._onClose?.();
+}
+const modalOpen = () => $('#modal-root').children.length > 0;
+const closeBtn = '<button class="x btn-ghost" data-close aria-label="إغلاق">✕</button>';
+
+function promptModal({ title, label, kind = 'text', value = '', required = true, okText = 'تم' }) {
+  return new Promise(resolve => {
+    let result = null;
+    const back = openModal(`
+      <h2>${esc(title)} ${closeBtn}</h2>
+      <form>
+        <label>${esc(label)}</label>
+        <input name="v" ${kind === 'money' ? 'inputmode="decimal" class="num"' : ''} value="${esc(value)}" autofocus autocomplete="off">
+        <p class="warn" hidden></p>
+        <div class="row" style="margin-top:14px"><button class="btn-primary btn-big" type="submit">${esc(okText)}</button></div>
+      </form>`, m => {
+      m.querySelector('form').addEventListener('submit', e => {
+        e.preventDefault();
+        const raw = m.querySelector('input').value.trim();
+        const warn = m.querySelector('.warn');
+        if (kind === 'money') {
+          const f = parseJOD(raw);
+          if (f === null) { warn.hidden = false; warn.textContent = 'اكتب المبلغ بالدينار، مثلاً 0.250'; return; }
+          result = f;
+        } else {
+          if (required && !raw) { warn.hidden = false; warn.textContent = 'هذا الحقل مطلوب'; return; }
+          result = raw;
+        }
+        closeModal(back);
+      });
+    });
+    back._onClose = () => resolve(result);
+  });
+}
+
+function confirmModal(title, body, okText = 'تأكيد', danger = false) {
+  return new Promise(resolve => {
+    let ok = false;
+    const back = openModal(`
+      <h2>${esc(title)} ${closeBtn}</h2>
+      <p>${body}</p>
+      <div class="row"><button data-close>رجوع</button><button class="${danger ? 'btn-bad' : 'btn-primary'}" data-ok>${esc(okText)}</button></div>`,
+    m => m.querySelector('[data-ok]').addEventListener('click', () => { ok = true; closeModal(back); }));
+    back._onClose = () => resolve(ok);
+  });
+}
+
+function chooseModal(title, options) {
+  return new Promise(resolve => {
+    let picked = null;
+    const back = openModal(`<h2>${esc(title)} ${closeBtn}</h2>
+      <div class="seg">${options.map(([v, t]) => `<button class="btn-big" data-v="${esc(v)}">${esc(t)}</button>`).join('')}</div>`,
+    m => m.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) { picked = b.dataset.v; closeModal(back); } }));
+    back._onClose = () => resolve(picked);
+  });
+}
+
+/* ---------- PIN ---------- */
+function keypadHTML(okText) {
+  return `<div class="pin-dots" aria-hidden="true"></div>
+    <div class="keypad">
+      ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button type="button" data-key="${n}">${n}</button>`).join('')}
+      <button type="button" data-key="del" aria-label="مسح">⌫</button>
+      <button type="button" data-key="0">0</button>
+      <button type="button" class="btn-primary" data-key="ok">${esc(okText)}</button>
+    </div>`;
+}
+function bindKeypad(root, onSubmit) {
+  let pin = '';
+  const dots = root.querySelector('.pin-dots');
+  const draw = () => { dots.innerHTML = Array.from({ length: Math.max(4, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join(''); };
+  draw();
+  const press = k => {
+    if (k === 'del') pin = pin.slice(0, -1);
+    else if (k === 'ok') { onSubmit(pin, () => { pin = ''; draw(); }); return; }
+    else if (pin.length < 8) pin += k;
+    draw();
+  };
+  root.addEventListener('click', e => { const b = e.target.closest('[data-key]'); if (b) press(b.dataset.key); });
+  const onKey = e => {
+    if (!root.isConnected) { document.removeEventListener('keydown', onKey); return; }
+    if (/^[0-9]$/.test(e.key)) press(e.key);
+    else if (e.key === 'Backspace') press('del');
+    else if (e.key === 'Enter') { e.preventDefault(); press('ok'); }
+  };
+  document.addEventListener('keydown', onKey);
+}
+async function checkPin(user, pin) {
+  return user && user.active && (await hashPin(user.salt, pin)) === user.pinHash;
+}
+
+// Resolves with the approving owner, or null. Skips the prompt when the owner is the one logged in.
+function requireOwner(reason) {
+  if (S.user?.role === 'owner') return Promise.resolve(S.user);
+  return new Promise(resolve => {
+    let approved = null;
+    const back = openModal(`<h2>رقم المالك ${closeBtn}</h2><p class="muted">${esc(reason)}</p>${keypadHTML('موافقة')}`, m => {
+      bindKeypad(m, async (pin, reset) => {
+        for (const u of S.users.filter(u => u.role === 'owner')) {
+          if (await checkPin(u, pin)) { approved = u; closeModal(back); return; }
+        }
+        reset(); toast('الرقم غلط', true);
+      });
+    });
+    back._onClose = () => resolve(approved);
+  });
+}
+
+/* ---------- boot ---------- */
+async function reload() {
+  S.products = (await db.all('products')).sort((a, b) => a.sku.localeCompare(b.sku));
+  S.users = await db.all('users');
+  S.customers = (await db.all('customers')).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  S.shift = (await db.all('shifts')).find(s => !s.closedAt) || null;
+  SHOP = { ...SHOP, ...(await db.getMeta('shop', {})) };
+}
+
+async function init() {
+  try { await navigator.storage?.persist?.(); } catch { /* not critical */ }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (!(await db.getMeta('seeded'))) {
+    await db.putMany(SEED_PRODUCTS.map(p => ({ store: 'products', value: { ...p, updatedAt: nowISO() } })));
+    await db.setMeta('seeded', nowISO());
+  }
+  await reload();
+  if (!S.users.length) renderSetup(); else renderLogin();
+}
+
+/* ---------- setup (first run) ---------- */
+function renderSetup() {
+  S.screen = 'setup';
+  $('#app').innerHTML = `<div class="center"><form class="card" id="setup">
+    <div class="brand">${brandName()}<small>تجهيز أول مرة</small></div>
+    <p class="muted">بنعمل حساب المالك. الرقم السري بيلزم للخصومات وتعديل الأسعار والمخزون والبيع بالدين.</p>
+    <label>اسم المالك</label><input name="name" required autocomplete="off">
+    <label>الرقم السري (4 أرقام أو أكثر)</label><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
+    <label>أعد الرقم السري</label><input name="pin2" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
+    <p class="warn" hidden></p>
+    <button class="btn-primary btn-big" style="margin-top:14px">ابدأ</button>
+    <button type="button" class="btn-ghost btn-big" id="restore">عندي نسخة احتياطية: استرجعها</button>
+  </form></div>`;
+  $('#restore').onclick = () => restoreFlow(false);
+  $('#setup').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const warn = e.target.querySelector('.warn');
+    if (f.get('pin') !== f.get('pin2')) { warn.hidden = false; warn.textContent = 'الرقمين مش متطابقين'; return; }
+    const salt = uuid();
+    const owner = { id: uuid(), name: String(f.get('name')).trim(), role: 'owner', salt, pinHash: await hashPin(salt, f.get('pin')), active: true, createdAt: nowISO() };
+    await db.putMany([{ store: 'users', value: owner }, logEvent('owner_created', { name: owner.name })]);
+    await reload();
+    renderLogin();
+  });
+}
+
+/* ---------- login ---------- */
+function renderLogin(selectedId) {
+  S.screen = 'login'; S.user = null;
+  const users = S.users.filter(u => u.active);
+  let sel = selectedId || (users.length === 1 ? users[0].id : null);
+  const shiftNote = S.shift ? `<p class="muted">في شفت مفتوح لـ <b>${esc(S.shift.userName)}</b> من ${tm(S.shift.openedAt)}</p>` : '';
+  $('#app').innerHTML = `<div class="center"><div class="card" id="login">
+    <div class="brand">${brandName()}<small>مين بيشتغل؟</small></div>${shiftNote}
+    <div class="user-pick">${users.map(u => `<button data-user="${u.id}" aria-pressed="${u.id === sel}">${esc(u.name)}${u.role === 'owner' ? ' <span class="badge">مالك</span>' : ''}</button>`).join('')}</div>
+    ${keypadHTML('دخول')}
+  </div></div>`;
+  const card = $('#login');
+  card.querySelector('.user-pick').addEventListener('click', e => {
+    const b = e.target.closest('[data-user]'); if (!b) return;
+    sel = b.dataset.user;
+    card.querySelectorAll('[data-user]').forEach(x => x.setAttribute('aria-pressed', x.dataset.user === sel));
+  });
+  bindKeypad(card, async (pin, reset) => {
+    const u = S.users.find(x => x.id === sel);
+    if (!u) { toast('اختار اسمك أول', true); return; }
+    if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }
+    S.user = u;
+    await db.putMany([logEvent('login')]);
+    afterLogin();
+  });
+}
+
+function afterLogin() {
+  if (S.shift && S.shift.userId !== S.user.id && S.user.role !== 'owner') {
+    $('#app').innerHTML = `<div class="center"><div class="card">
+      <div class="brand">${brandName()}</div>
+      <p>في شفت مفتوح لـ <b>${esc(S.shift.userName)}</b>. لازم يتسكر قبل ما تفتح شفتك، أو يدخل المالك.</p>
+      <button class="btn-big" id="back">رجوع</button></div></div>`;
+    $('#back').onclick = () => renderLogin();
+    return;
+  }
+  if (!S.shift) renderOpenShift(); else renderPOS();
+}
+
+/* ---------- open shift ---------- */
+async function renderOpenShift() {
+  S.screen = 'open';
+  const shifts = (await db.all('shifts')).filter(s => s.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt));
+  const last = shifts[0];
+  $('#app').innerHTML = `<div class="center"><form class="card" id="open">
+    <div class="brand">${brandName()}<small>أهلاً ${esc(S.user.name)}</small></div>
+    <h3>فتح شفت</h3>
+    <label>كم في الدرج هلأ؟ (فكة البداية)</label>
+    <input name="float" inputmode="decimal" class="num" placeholder="0.000" autofocus autocomplete="off">
+    ${last ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
+    <p class="warn" hidden></p>
+    <button class="btn-primary btn-big" style="margin-top:14px">افتح الشفت</button>
+    <button type="button" class="btn-ghost btn-big" id="out">خروج</button>
+  </form></div>`;
+  $('#out').onclick = () => renderLogin();
+  $('#open').addEventListener('submit', async e => {
+    e.preventDefault();
+    const v = e.target.float.value.trim();
+    const f = v === '' ? 0 : parseJOD(v);
+    if (f === null) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = 'اكتب المبلغ بالدينار، مثلاً 20 أو 15.500'; return; }
+    const shift = { id: uuid(), userId: S.user.id, userName: S.user.name, openedAt: nowISO(), openingFils: f, closedAt: null };
+    S.shift = shift;
+    await db.putMany([{ store: 'shifts', value: shift }, logEvent('shift_open', { openingFils: f })]);
+    renderPOS();
+  });
+}
+
+/* ---------- POS ---------- */
+const visible = p => p.status !== 'inactive_planned' && p.status !== 'inactive';
+const cartTotal = () => S.cart.reduce((t, l) => t + l.qty * l.unitFils, 0);
+
+function renderPOS() {
+  S.screen = 'pos';
+  $('#app').innerHTML = `<div class="pos">
+    <header class="topbar">
+      <span class="brand" style="color:#fff;font-size:1.3rem">${brandName()}</span>
+      <span class="net ${navigator.onLine ? '' : 'off'}" title="${navigator.onLine ? 'متصل' : 'بدون إنترنت، البيع شغال'}"></span>
+      <span class="who">${esc(S.user.name)}<br>شفت من ${tm(S.shift.openedAt)}</span>
+      <span class="spacer"></span>
+      <button data-act="sales">الفواتير</button>
+      <button data-act="shift">الشفت</button>
+      <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
+      <button data-act="lock" class="logout" aria-label="تسجيل خروج" title="تسجيل خروج">${ICON_LOGOUT}<span class="lbl">خروج</span></button>
+    </header>
+    <div class="main">
+      <section class="catalog">
+        <div class="searchbar">
+          <input id="q" type="search" placeholder="ابحث أو امسح باركود" value="${esc(S.q)}" autocomplete="off">
+          <button data-act="camera" aria-label="مسح بالكاميرا">📷</button>
+        </div>
+        <nav class="tabs">${CATEGORIES.map(c => `<button data-act="cat" data-cat="${c.id}" aria-pressed="${S.cat === c.id}">${c.name}</button>`).join('')}</nav>
+        <div class="grid" id="grid"></div>
+      </section>
+      <aside class="cart ${S.cartOpen ? 'open' : ''}" id="cart"></aside>
+    </div>
+  </div>`;
+  $('#q').addEventListener('input', e => { S.q = e.target.value; renderGrid(); });
+  renderGrid();
+  renderCart();
+}
+
+function renderGrid() {
+  const q = S.q.trim().toLowerCase();
+  let list = S.products.filter(visible);
+  if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || p.barcode === q);
+  else if (S.cat !== 'all') list = list.filter(p => p.category === S.cat);
+  $('#grid').innerHTML = list.length ? list.map(p => `
+    <button class="prod ${p.department === 'tobacco' ? 'tobacco' : ''} ${p.status === 'review_variant_price' ? 'review' : ''}" data-act="add" data-sku="${p.sku}">
+      <span class="name">${esc(p.name)}</span>
+      <span class="price num">${p.price_presets ? 'سعر متغير' : fmt(p.price_fils)}</span>
+    </button>`).join('') : '<div class="empty">ما في أصناف</div>';
+}
+
+function renderCart() {
+  const total = cartTotal();
+  const count = S.cart.reduce((t, l) => t + l.qty, 0);
+  $('#cart').className = `cart ${S.cartOpen ? 'open' : ''}`;
+  $('#cart').innerHTML = `
+    <div class="cart-head"><b>الطلب</b><span class="spacer"></span>
+      ${S.cart.length ? '<button class="btn-ghost" data-act="clear">تفريغ</button>' : ''}</div>
+    <div class="cart-lines">${S.cart.length ? S.cart.map(l => `
+      <div class="line">
+        <div><div class="lname">${esc(l.name)}${l.gift ? ' <span class="badge">هدية</span>' : ''}</div>
+          <div class="lmeta num">${fmt(l.unitFils)} × ${l.qty} = ${fmt(l.unitFils * l.qty)}${l.overriddenBy ? ' <span class="badge">سعر معدل</span>' : ''}</div></div>
+        <div class="qty">
+          <button data-act="dec" data-key="${l.key}" aria-label="ناقص">−</button>
+          <b class="num">${l.qty}</b>
+          <button data-act="inc" data-key="${l.key}" aria-label="زائد">+</button>
+        </div>
+        <div class="chips">
+          ${l.category === 'hot' ? SUGAR.map(s => `<button class="chip" data-act="note" data-key="${l.key}" data-note="${s}" aria-pressed="${l.note === s}">${s}</button>`).join('') : ''}
+          ${!l.gift ? `<button class="chip" data-act="price" data-key="${l.key}">تعديل السعر</button>` : ''}
+        </div>
+      </div>`).join('') : '<p class="muted" style="text-align:center;padding:20px">اختار صنف أو امسح باركود</p>'}</div>
+    <div class="cart-foot">
+      <button class="cart-toggle btn-ghost" data-act="toggleCart" style="width:100%;margin-bottom:6px">${S.cartOpen ? 'إخفاء التفاصيل ▾' : `عرض الطلب (${count}) ▴`}</button>
+      <div class="total"><span>المجموع</span><span class="num">${fmt(total)}</span></div>
+      <button class="btn-primary btn-big" data-act="pay" ${S.cart.length ? '' : 'disabled'}>الدفع</button>
+    </div>`;
+}
+
+function addToCart(p, unitFils = p.price_fils, gift = false) {
+  const same = S.cart.find(l => l.sku === p.sku && l.unitFils === unitFils && !l.note && !l.overriddenBy && l.gift === gift);
+  if (same) same.qty++;
+  else S.cart.push({ key: uuid(), sku: p.sku, name: p.name, category: p.category, department: p.department, listFils: p.price_fils ?? unitFils, unitFils, qty: 1, note: null, gift, overriddenBy: null });
+  renderCart();
+}
+
+function addProduct(p) {
+  if (p.price_presets) {
+    const back = openModal(`<h2>${esc(p.name)} ${closeBtn}</h2>
+      <div class="seg">${p.price_presets.map(f => `<button class="btn-big" data-f="${f}">${f === 0 ? 'هدية' : fmt(f)}</button>`).join('')}</div>`,
+    m => m.addEventListener('click', e => {
+      const b = e.target.closest('[data-f]'); if (!b) return;
+      const f = Number(b.dataset.f);
+      addToCart(p, f, f === 0);
+      closeModal(back);
+    }));
+    return;
+  }
+  addToCart(p);
+}
+
+const actions = {
+  cat: el => { S.cat = el.dataset.cat; S.q = ''; $('#q').value = ''; document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.cat === S.cat)); renderGrid(); },
+  add: el => addProduct(S.products.find(p => p.sku === el.dataset.sku)),
+  inc: el => { S.cart.find(l => l.key === el.dataset.key).qty++; renderCart(); },
+  dec: el => { const l = S.cart.find(x => x.key === el.dataset.key); l.qty--; if (l.qty <= 0) S.cart = S.cart.filter(x => x !== l); renderCart(); },
+  note: el => { const l = S.cart.find(x => x.key === el.dataset.key); l.note = l.note === el.dataset.note ? null : el.dataset.note; renderCart(); },
+  price: async el => {
+    const l = S.cart.find(x => x.key === el.dataset.key);
+    const owner = await requireOwner(`تعديل سعر ${l.name}`);
+    if (!owner) return;
+    const f = await promptModal({ title: `سعر ${l.name}`, label: `السعر الأصلي ${fmt(l.listFils)} د.أ. السعر الجديد للحبة:`, kind: 'money', value: fmt(l.unitFils) });
+    if (f === null) return;
+    l.unitFils = f; l.overriddenBy = { id: owner.id, name: owner.name };
+    renderCart();
+  },
+  clear: async () => { if (await confirmModal('تفريغ الطلب', 'بدك تمسح كل الأصناف من الطلب؟', 'تفريغ', true)) { S.cart = []; renderCart(); } },
+  toggleCart: () => { S.cartOpen = !S.cartOpen; renderCart(); },
+  pay: () => openPayment(),
+  sales: () => openSales(),
+  shift: () => openShift(),
+  admin: async () => { if (await requireOwner('دخول الإعدادات')) openAdmin(); },
+  lock: () => { S.cart = []; renderLogin(); },
+  camera: () => openScanner(code => handleScan(code)),
+};
+
+document.addEventListener('click', e => {
+  if (e.target.closest('#modal-root')) return;
+  const el = e.target.closest('[data-act]');
+  if (el && actions[el.dataset.act]) actions[el.dataset.act](el, e);
+});
+window.addEventListener('online', () => S.screen === 'pos' && $('.net')?.classList.remove('off'));
+window.addEventListener('offline', () => S.screen === 'pos' && $('.net')?.classList.add('off'));
+
+/* ---------- barcode: keyboard-wedge scanners type fast and end with Enter ---------- */
+let scanBuf = '', scanLast = 0;
+document.addEventListener('keydown', e => {
+  if (e.target?.dataset && 'scanTarget' in e.target.dataset) return; // barcode fields take scans directly
+  const t = performance.now();
+  if (e.key === 'Enter') {
+    if (scanBuf.length >= 4 && t - scanLast < 80) {
+      e.preventDefault();
+      const code = scanBuf;
+      const el = e.target;
+      if (el && typeof el.value === 'string' && el.value.endsWith(code)) {
+        el.value = el.value.slice(0, -code.length);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      handleScan(code);
+    }
+    scanBuf = '';
+    return;
+  }
+  if (e.key.length === 1) {
+    if (t - scanLast > 80) scanBuf = '';
+    scanBuf += e.key; scanLast = t;
+  }
+}, true);
+
+function handleScan(code) {
+  if (S.screen !== 'pos' || modalOpen()) return;
+  const p = S.products.find(x => x.barcode === code);
+  if (p) {
+    if (!visible(p)) { toast(`${p.name} موقوف`, true); return; }
+    addProduct(p); toast(`+ ${p.name}`); return;
+  }
+  const back = openModal(`<h2>باركود جديد ${closeBtn}</h2>
+    <p>الباركود <b class="num">${esc(code)}</b> مش مربوط بأي صنف.</p>
+    <button class="btn-primary btn-big" data-link>اربطه بصنف (رقم المالك)</button>`, m => {
+    m.querySelector('[data-link]').onclick = async () => {
+      closeModal(back);
+      if (!(await requireOwner('ربط باركود بصنف'))) return;
+      const p2 = await pickProduct('اختار الصنف لهذا الباركود');
+      if (!p2) return;
+      const updated = { ...p2, barcode: code, updatedAt: nowISO() };
+      await db.putMany([{ store: 'products', value: updated }, logEvent('barcode_link', { sku: p2.sku, barcode: code, previous: p2.barcode })]);
+      await reload();
+      addProduct(updated);
+      toast(`انربط ${updated.name}`);
+    };
+  });
+}
+
+function pickProduct(title) {
+  return new Promise(resolve => {
+    let picked = null;
+    const back = openModal(`<h2>${esc(title)} ${closeBtn}</h2>
+      <input id="pp-q" type="search" placeholder="ابحث بالاسم" autofocus autocomplete="off">
+      <div class="list" id="pp-list" style="max-height:50dvh;overflow:auto"></div>`, m => {
+      const draw = () => {
+        const q = m.querySelector('#pp-q').value.trim().toLowerCase();
+        const list = S.products.filter(p => !q || p.name.toLowerCase().includes(q)).slice(0, 60);
+        m.querySelector('#pp-list').innerHTML = list.map(p => `<button class="item" style="text-align:start" data-sku="${p.sku}">${esc(p.name)} <span class="muted num">${p.price_fils != null ? fmt(p.price_fils) : ''}</span>${p.barcode ? ' <span class="badge">عليه باركود</span>' : ''}</button>`).join('');
+      };
+      m.querySelector('#pp-q').addEventListener('input', draw);
+      m.querySelector('#pp-list').addEventListener('click', e => {
+        const b = e.target.closest('[data-sku]'); if (!b) return;
+        picked = S.products.find(p => p.sku === b.dataset.sku); closeModal(back);
+      });
+      draw();
+    });
+    back._onClose = () => resolve(picked);
+  });
+}
+
+/* ---------- camera scanner (Android Chrome has BarcodeDetector) ---------- */
+async function openScanner(onCode) {
+  if (!('BarcodeDetector' in window)) { toast('الكاميرا مش مدعومة على هذا المتصفح. استعمل السكانر أو Chrome على أندرويد', true); return; }
+  let stream, timer, stopped = false;
+  const stop = () => { stopped = true; clearInterval(timer); stream?.getTracks().forEach(t => t.stop()); };
+  const back = openModal(`<h2>امسح الباركود ${closeBtn}</h2><video class="scan" playsinline muted></video><p class="muted">قرّب الباركود من الكاميرا</p>`);
+  back._onClose = stop;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    if (stopped) { stop(); return; }
+    const video = back.querySelector('video');
+    video.srcObject = stream; await video.play();
+    const detector = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'] });
+    timer = setInterval(async () => {
+      if (stopped || video.readyState < 2) return;
+      const codes = await detector.detect(video).catch(() => []);
+      if (codes.length) { const c = codes[0].rawValue; closeModal(back); onCode(c); }
+    }, 250);
+  } catch {
+    closeModal(back);
+    toast('ما قدرنا نفتح الكاميرا. اسمح للمتصفح يستعملها', true);
+  }
+}
+
+/* ---------- payment ---------- */
+async function customerBalance(id) {
+  const [sales, voids, cols] = await Promise.all([db.all('sales'), db.all('voids'), db.all('collections')]);
+  const voided = new Set(voids.map(v => v.saleId));
+  let bal = 0;
+  for (const s of sales) if (s.customerId === id && !voided.has(s.id)) for (const p of s.payments) if (p.method === 'credit') bal += p.fils;
+  for (const c of cols) if (c.customerId === id) bal -= c.fils;
+  return bal;
+}
+
+function openPayment() {
+  const total = cartTotal();
+  let method = 'cash';
+  const back = openModal(`
+    <h2>الدفع ${closeBtn}</h2>
+    <div class="big-num num">${fmt(total)} <small>د.أ</small></div>
+    <div class="seg" id="methods">${['cash', 'cliq', 'split', 'credit', 'gift'].map(m => `<button data-m="${m}" aria-pressed="${m === method}">${METHOD_NAME[m]}</button>`).join('')}</div>
+    <div id="pay-body"></div>
+    <p class="warn" id="pay-warn" hidden></p>
+    <button class="btn-primary btn-big" id="pay-ok" style="margin-top:12px">تم</button>`, m => {
+    const body = m.querySelector('#pay-body');
+    const warn = m.querySelector('#pay-warn');
+    const ok = m.querySelector('#pay-ok');
+    const setWarn = t => { warn.hidden = !t; warn.textContent = t || ''; };
+
+    const draw = () => {
+      setWarn('');
+      m.querySelectorAll('[data-m]').forEach(b => b.setAttribute('aria-pressed', b.dataset.m === method));
+      if (method === 'cash') {
+        const quick = [1000, 5000, 10000, 20000, 50000].filter(f => f >= total).slice(0, 3);
+        body.innerHTML = `<label>المبلغ اللي أخذته من الزبون</label>
+          <input id="recv" inputmode="decimal" class="num" placeholder="${fmt(total)}" autocomplete="off">
+          <div class="quick"><button data-q="${total}">مضبوط</button>${quick.map(f => `<button data-q="${f}" class="num">${fmt(f)}</button>`).join('')}</div>
+          <div class="change" id="chg"></div>`;
+        const recv = body.querySelector('#recv');
+        const upd = () => {
+          const f = recv.value.trim() === '' ? total : parseJOD(recv.value);
+          const chg = body.querySelector('#chg');
+          if (f === null) { chg.innerHTML = '<span class="warn">مبلغ غير صحيح</span>'; ok.disabled = true; return; }
+          if (f < total) { chg.innerHTML = `<span class="warn">ناقص ${fmt(total - f)}</span>`; ok.disabled = true; return; }
+          chg.innerHTML = `الباقي للزبون: <b class="num">${fmt(f - total)}</b>`; ok.disabled = false;
+        };
+        recv.addEventListener('input', upd);
+        body.querySelector('.quick').addEventListener('click', e => { const b = e.target.closest('[data-q]'); if (b) { recv.value = fmt(Number(b.dataset.q)); upd(); } });
+        upd(); setTimeout(() => recv.focus(), 30);
+      } else if (method === 'cliq') {
+        body.innerHTML = `${SHOP.cliq ? `<p>حوّل على كليك: <b class="num">${esc(SHOP.cliq)}</b></p>` : ''}<p>تأكد إن التحويل وصل على كليك قبل ما تكبس تم.</p>`; ok.disabled = false;
+      } else if (method === 'split') {
+        body.innerHTML = `<label>الجزء الكاش</label><input id="cashpart" inputmode="decimal" class="num" autocomplete="off"><div class="change" id="rest"></div>`;
+        const inp = body.querySelector('#cashpart');
+        const upd = () => {
+          const f = parseJOD(inp.value);
+          const rest = body.querySelector('#rest');
+          if (f === null || f <= 0 || f >= total) { rest.innerHTML = '<span class="muted">الكاش لازم يكون أقل من المجموع</span>'; ok.disabled = true; return; }
+          rest.innerHTML = `على كليك: <b class="num">${fmt(total - f)}</b>`; ok.disabled = false;
+        };
+        inp.addEventListener('input', upd); upd(); setTimeout(() => inp.focus(), 30);
+      } else if (method === 'credit') {
+        const list = S.customers.filter(c => c.active);
+        body.innerHTML = list.length ? `<label>على حساب مين؟</label><select id="cust"><option value="">اختار</option>${list.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select><p class="muted" id="cinfo"></p>`
+          : '<p class="warn">ما في أشخاص معتمدين للدين. المالك بيضيفهم من الإدارة.</p>';
+        ok.disabled = true;
+        const sel = body.querySelector('#cust');
+        sel?.addEventListener('change', async () => {
+          const c = S.customers.find(x => x.id === sel.value);
+          const info = body.querySelector('#cinfo');
+          if (!c) { ok.disabled = true; info.textContent = ''; return; }
+          const bal = await customerBalance(c.id);
+          const after = bal + total;
+          info.innerHTML = `عليه هلأ <b class="num">${fmt(bal)}</b>، بعد هاي <b class="num">${fmt(after)}</b>${c.limitFils != null ? `، السقف <b class="num">${fmt(c.limitFils)}</b>` : ''}`;
+          const over = c.limitFils != null && after > c.limitFils;
+          if (over) setWarn('هيك بيتجاوز سقف الدين'); else setWarn('');
+          ok.disabled = over;
+        });
+      } else if (method === 'gift') {
+        body.innerHTML = `<p>الطلب كله هدية: بينزل من المخزون بدون مبيعات، وبينسجل باسمك.</p><label>لمين أو ليش؟ (اختياري)</label><input id="gnote" autocomplete="off">`;
+        ok.disabled = false;
+      }
+    };
+    m.querySelector('#methods').addEventListener('click', e => { const b = e.target.closest('[data-m]'); if (b) { method = b.dataset.m; draw(); } });
+    m.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); ok.click(); } });
+    draw();
+
+    ok.addEventListener('click', async () => {
+      if (ok.disabled) return;
+      let payments = [], tendered = null, change = 0, customerId = null, approvedBy = null, note = null;
+      if (method === 'cash') {
+        const v = body.querySelector('#recv').value.trim();
+        tendered = v === '' ? total : parseJOD(v);
+        change = tendered - total;
+        payments = [{ method: 'cash', fils: total }];
+      } else if (method === 'cliq') payments = [{ method: 'cliq', fils: total }];
+      else if (method === 'split') {
+        const c = parseJOD(body.querySelector('#cashpart').value);
+        payments = [{ method: 'cash', fils: c }, { method: 'cliq', fils: total - c }];
+      } else if (method === 'credit') {
+        customerId = body.querySelector('#cust').value;
+        const owner = await requireOwner('بيع بالدين');
+        if (!owner) return;
+        approvedBy = { id: owner.id, name: owner.name };
+        payments = [{ method: 'credit', fils: total }];
+      } else if (method === 'gift') note = body.querySelector('#gnote').value.trim() || null;
+
+      ok.disabled = true;
+      try {
+        const sale = await saveSale({ kind: method === 'gift' ? 'gift' : 'sale', method, payments, tendered, change, customerId, approvedBy, note });
+        closeModal(back);
+        showDone(sale);
+      } catch (err) {
+        ok.disabled = false; setWarn('ما انحفظت الفاتورة، جرّب مرة ثانية'); console.error(err);
+      }
+    });
+  });
+}
+
+async function saveSale({ kind, method, payments, tendered, change, customerId, approvedBy, note }) {
+  const lines = S.cart.map(l => ({ sku: l.sku, name: l.name, category: l.category, department: l.department, qty: l.qty, unitFils: kind === 'gift' ? 0 : l.unitFils, listFils: l.listFils, note: l.note, gift: kind === 'gift' || l.gift, overriddenBy: l.overriddenBy }));
+  const dept = { tobacco: 0, goods: 0 };
+  for (const l of lines) dept[l.department] += l.qty * l.unitFils;
+  const total = dept.tobacco + dept.goods;
+  const sum = payments.reduce((t, p) => t + p.fils, 0);
+  if (kind === 'sale' && sum !== total) throw new Error('payments do not match total');
+  const customer = customerId ? S.customers.find(c => c.id === customerId) : null;
+  const sale = {
+    id: uuid(), no: await nextSaleNo(), shiftId: S.shift.id, userId: S.user.id, userName: S.user.name, at: nowISO(),
+    kind, method, lines, totalFils: total, deptFils: dept, payments, tenderedFils: tendered, changeFils: change,
+    customerId, customerName: customer?.name ?? null, approvedBy, note,
+  };
+  const writes = [{ store: 'sales', value: sale }];
+  for (const l of lines) writes.push({ store: 'stock_moves', value: { id: uuid(), at: sale.at, sku: l.sku, qty: -l.qty, reason: l.gift ? 'gift' : 'sale', refId: sale.id } });
+  if (kind === 'gift') writes.push(logEvent('gift', { saleId: sale.id, value: lines.reduce((t, l) => t + l.qty * l.listFils, 0), note }));
+  if (lines.some(l => l.overriddenBy)) writes.push(logEvent('price_override', { saleId: sale.id, lines: lines.filter(l => l.overriddenBy).map(l => ({ sku: l.sku, listFils: l.listFils, unitFils: l.unitFils, by: l.overriddenBy.name })) }));
+  if (customerId) writes.push(logEvent('credit_sale', { saleId: sale.id, customerId, totalFils: total, approvedBy: approvedBy?.name }));
+  await db.putMany(writes);
+  S.cart = []; S.cartOpen = false;
+  renderCart();
+  return sale;
+}
+
+async function nextSaleNo() {
+  const n = (await db.getMeta('saleNo', 0)) + 1;
+  await db.setMeta('saleNo', n);
+  return n;
+}
+
+function receiptText(sale) {
+  const rows = sale.lines.map(l => `${l.qty}× ${l.name}${l.note ? ` (${l.note})` : ''}  ${fmt(l.qty * l.unitFils)}`);
+  return [`${SHOP.name} ☕`, `فاتورة رقم ${sale.no}`, dtm(sale.at), '', ...rows, '', `المجموع: ${fmt(sale.totalFils)} د.أ`,
+    `الدفع: ${METHOD_NAME[sale.method]}`, sale.changeFils ? `الباقي: ${fmt(sale.changeFils)} د.أ` : '', '', SHOP.footer].filter((x, i, a) => x !== '' || a[i - 1] !== '').join('\n');
+}
+function waLink(phone, text) {
+  let p = String(phone || '').replace(/\D/g, '');
+  if (p.startsWith('00')) p = p.slice(2);
+  if (p.startsWith('07')) p = '962' + p.slice(1);
+  return `https://wa.me/${p}?text=${encodeURIComponent(text)}`;
+}
+function sendReceipt(sale) {
+  const back = openModal(`<h2>إرسال الوصل ${closeBtn}</h2>
+    <label>رقم واتساب الزبون</label><input id="ph" type="tel" inputmode="tel" class="num" placeholder="07XXXXXXXX" autofocus>
+    <button class="btn-primary btn-big" id="send" style="margin-top:12px">افتح واتساب</button>`, m => {
+    m.querySelector('#send').onclick = () => {
+      window.open(waLink(m.querySelector('#ph').value, receiptText(sale)), '_blank', 'noopener');
+      closeModal(back);
+    };
+  });
+}
+
+function showDone(sale) {
+  const back = openModal(`
+    <h2>${sale.kind === 'gift' ? 'انسجلت الهدية' : 'تم البيع'} ✓ ${closeBtn}</h2>
+    ${sale.kind === 'sale' ? `<div class="big-num num">${fmt(sale.totalFils)}</div>` : ''}
+    ${sale.changeFils ? `<div class="change">الباقي للزبون: <b class="num">${fmt(sale.changeFils)}</b></div>` : ''}
+    <div class="row" style="margin-top:12px">
+      ${sale.kind === 'sale' ? '<button id="wa">وصل واتساب</button>' : ''}
+      <button class="btn-primary" data-close>بيع جديد</button>
+    </div>`, m => { const wa = m.querySelector('#wa'); if (wa) wa.onclick = () => sendReceipt(sale); });
+  return back;
+}
+
+/* ---------- sales list + void ---------- */
+async function openSales() {
+  const [sales, voids] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id)]);
+  const voided = new Map(voids.map(v => [v.saleId, v]));
+  sales.sort((a, b) => b.at.localeCompare(a.at));
+  const back = openModal(`<h2>فواتير الشفت ${closeBtn}</h2>
+    <div class="list">${sales.length ? sales.map(s => {
+      const v = voided.get(s.id);
+      return `<div class="item ${v ? 'void' : ''}">
+        <div class="row"><b>#${s.no}</b><span class="muted">${tm(s.at)}</span><span>${METHOD_NAME[s.method]}${s.customerName ? ` · ${esc(s.customerName)}` : ''}</span><b class="num" style="text-align:end">${fmt(s.totalFils)}</b></div>
+        <div class="muted" style="font-size:.85rem">${s.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')}</div>
+        ${v ? `<div class="warn" style="text-decoration:none">ملغاة: ${esc(v.reason)} (${esc(v.userName)})</div>` : `<div class="row" style="margin-top:6px">
+          ${s.kind === 'sale' ? `<button data-wa="${s.id}">وصل واتساب</button>` : ''}
+          <button class="btn-bad" data-void="${s.id}">إلغاء</button></div>`}
+      </div>`;
+    }).join('') : '<p class="muted">لسا ما في فواتير بهذا الشفت</p>'}</div>`, m => {
+    m.addEventListener('click', async e => {
+      const wa = e.target.closest('[data-wa]');
+      if (wa) { sendReceipt(sales.find(s => s.id === wa.dataset.wa)); return; }
+      const vb = e.target.closest('[data-void]');
+      if (!vb) return;
+      const sale = sales.find(s => s.id === vb.dataset.void);
+      const reason = await promptModal({ title: `إلغاء الفاتورة #${sale.no}`, label: 'ليش بدك تلغيها؟', okText: 'إلغاء الفاتورة' });
+      if (!reason) return;
+      const v = { id: uuid(), saleId: sale.id, shiftId: sale.shiftId, at: nowISO(), userId: S.user.id, userName: S.user.name, reason };
+      const writes = [{ store: 'voids', value: v }, logEvent('void', { saleId: sale.id, no: sale.no, totalFils: sale.totalFils, reason })];
+      for (const l of sale.lines) writes.push({ store: 'stock_moves', value: { id: uuid(), at: v.at, sku: l.sku, qty: l.qty, reason: 'void', refId: v.id } });
+      await db.putMany(writes);
+      const cashBack = sale.payments.filter(p => p.method === 'cash').reduce((t, p) => t + p.fils, 0);
+      toast(cashBack ? `انلغت. رجّع للزبون ${fmt(cashBack)} كاش` : 'انلغت الفاتورة');
+      closeModal(back); openSales();
+    });
+  });
+}
+
+/* ---------- shift summary + close ---------- */
+async function shiftTotals(shift) {
+  const [sales, voids, cols] = await Promise.all([
+    db.byIndex('sales', 'shiftId', shift.id), db.byIndex('voids', 'shiftId', shift.id), db.byIndex('collections', 'shiftId', shift.id)]);
+  const voided = new Set(voids.map(v => v.saleId));
+  const t = { count: 0, total: 0, tobacco: 0, goods: 0, cash: 0, cliq: 0, credit: 0, giftCount: 0, giftValue: 0, voidCount: 0, voidValue: 0, colCash: 0, colCliq: 0 };
+  for (const s of sales) {
+    if (voided.has(s.id)) { t.voidCount++; t.voidValue += s.totalFils; continue; }
+    if (s.kind === 'gift') { t.giftCount++; t.giftValue += s.lines.reduce((a, l) => a + l.qty * l.listFils, 0); continue; }
+    t.count++; t.total += s.totalFils; t.tobacco += s.deptFils.tobacco; t.goods += s.deptFils.goods;
+    for (const p of s.payments) t[p.method] += p.fils;
+  }
+  for (const c of cols) { if (c.method === 'cash') t.colCash += c.fils; else t.colCliq += c.fils; }
+  t.expectedCash = shift.openingFils + t.cash + t.colCash;
+  return t;
+}
+
+function totalsHTML(shift, t) {
+  return `<div class="kv">
+    <span>فتح الشفت</span><span>${esc(shift.userName)} · ${tm(shift.openedAt)}</span>
+    <span>عدد الفواتير</span><span class="num">${t.count}</span>
+    <span class="sep"></span>
+    <span>مبيعات الدخان</span><span class="num">${fmt(t.tobacco)}</span>
+    <span>مبيعات البضاعة</span><span class="num">${fmt(t.goods)}</span>
+    <span><b>مجموع المبيعات</b></span><span class="num"><b>${fmt(t.total)}</b></span>
+    <span class="sep"></span>
+    <span>كاش</span><span class="num">${fmt(t.cash)}</span>
+    <span>كليك</span><span class="num">${fmt(t.cliq)}</span>
+    <span>دين</span><span class="num">${fmt(t.credit)}</span>
+    ${t.colCash || t.colCliq ? `<span>تحصيل ديون (كاش / كليك)</span><span class="num">${fmt(t.colCash)} / ${fmt(t.colCliq)}</span>` : ''}
+    <span>هدايا</span><span class="num">${t.giftCount} (${fmt(t.giftValue)})</span>
+    <span>فواتير ملغاة</span><span class="num">${t.voidCount} (${fmt(t.voidValue)})</span>
+    <span class="sep"></span>
+    <span>فكة البداية</span><span class="num">${fmt(shift.openingFils)}</span>
+    <span><b>المفروض بالدرج</b></span><span class="num"><b>${fmt(t.expectedCash)}</b></span>
+  </div>`;
+}
+
+async function openShift() {
+  const t = await shiftTotals(S.shift);
+  const back = openModal(`<h2>الشفت ${closeBtn}</h2>${totalsHTML(S.shift, t)}
+    <button class="btn-dark btn-big" id="close-shift">إغلاق الشفت وعدّ الدرج</button>`, m => {
+    m.querySelector('#close-shift').onclick = () => { closeModal(back); closeShiftFlow(t); };
+  });
+}
+
+function closeShiftFlow(t) {
+  const back = openModal(`<h2>إغلاق الشفت ${closeBtn}</h2>
+    <div class="kv"><span>المفروض بالدرج</span><span class="num"><b>${fmt(t.expectedCash)}</b></span></div>
+    <label>كم عدّيت بالدرج؟</label><input id="counted" inputmode="decimal" class="num" autofocus autocomplete="off">
+    <div class="change" id="diff"></div>
+    <label>ملاحظة (اختياري)</label><input id="cnote" autocomplete="off">
+    <button class="btn-dark btn-big" id="do-close" disabled style="margin-top:12px">إغلاق الشفت</button>`, m => {
+    const inp = m.querySelector('#counted'), btn = m.querySelector('#do-close'), diffEl = m.querySelector('#diff');
+    inp.addEventListener('input', () => {
+      const f = parseJOD(inp.value);
+      if (f === null) { diffEl.textContent = ''; btn.disabled = true; return; }
+      const d = f - t.expectedCash;
+      diffEl.innerHTML = d === 0 ? '<b style="color:var(--good)">مضبوط ✓</b>' : d > 0 ? `زيادة <b class="num">${fmt(d)}</b>` : `<span class="warn">ناقص <span class="num">${fmt(-d)}</span></span>`;
+      btn.disabled = false;
+    });
+    btn.onclick = async () => {
+      const counted = parseJOD(inp.value);
+      const closed = {
+        ...S.shift, closedAt: nowISO(), closedById: S.user.id, closedByName: S.user.name,
+        countedFils: counted, expectedFils: t.expectedCash, diffFils: counted - t.expectedCash,
+        note: m.querySelector('#cnote').value.trim() || null, totals: t,
+      };
+      await db.putMany([{ store: 'shifts', value: closed }, logEvent('shift_close', { expectedFils: t.expectedCash, countedFils: counted, diffFils: closed.diffFils })]);
+      closeModal(back);
+      S.shift = null; S.cart = [];
+      showClosed(closed);
+    };
+  });
+}
+
+function showClosed(shift) {
+  S.screen = 'closed';
+  $('#app').innerHTML = `<div class="center"><div class="card">
+    <div class="brand">${brandName()}<small>انسكر الشفت ✓</small></div>
+    ${totalsHTML(shift, shift.totals)}
+    <div class="kv"><span>عدّ الدرج</span><span class="num">${fmt(shift.countedFils)}</span>
+    <span><b>الفرق</b></span><span class="num"><b>${fmt(shift.diffFils)}</b></span></div>
+    <button class="btn-primary btn-big" id="ok">تمام</button></div></div>`;
+  $('#ok').onclick = () => renderLogin();
+}
+
+/* ---------- admin (owner) ---------- */
+function openAdmin(tab = 'users') {
+  const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
+    <div class="seg" id="atabs">
+      <button data-t="users">الحسابات</button><button data-t="products">الأصناف والأسعار</button>
+      <button data-t="shop">المحل</button><button data-t="customers">الدين</button><button data-t="backup">نسخة احتياطية</button>
+    </div><div id="abody"></div>`, m => {
+    const body = m.querySelector('#abody');
+    const show = async t => {
+      tab = t;
+      m.querySelectorAll('[data-t]').forEach(b => b.setAttribute('aria-pressed', b.dataset.t === t));
+      if (t === 'products') adminProducts(body);
+      if (t === 'users') adminUsers(body);
+      if (t === 'shop') adminShop(body);
+      if (t === 'customers') adminCustomers(body);
+      if (t === 'backup') adminBackup(body);
+    };
+    m.querySelector('#atabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (b) show(b.dataset.t); });
+    show(tab);
+  });
+  return back;
+}
+
+function adminShop(body) {
+  body.innerHTML = `<form id="shop">
+    <label>اسم المحل (بيطلع فوق وعلى الوصل)</label><input name="sname" value="${esc(SHOP.name)}" required autocomplete="off">
+    <label>رقم أو اسم كليك (بيطلع للكاشير وقت الدفع بكليك)</label><input name="cliq" value="${esc(SHOP.cliq)}" autocomplete="off">
+    <label>آخر سطر بالوصل</label><input name="footer" value="${esc(SHOP.footer)}" autocomplete="off">
+    <button class="btn-primary btn-big" style="margin-top:12px">حفظ</button></form>`;
+  body.querySelector('#shop').addEventListener('submit', async e => {
+    e.preventDefault();
+    const f = e.target;
+    const next = { name: f.sname.value.trim() || 'هُفهف', cliq: f.cliq.value.trim(), footer: f.footer.value.trim() };
+    await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }, logEvent('shop_settings', { before: SHOP, after: next })]);
+    SHOP = next;
+    if (S.screen === 'pos') { $('.topbar .brand').textContent = SHOP.name; }
+    toast('انحفظت إعدادات المحل');
+  });
+}
+
+function adminProducts(body) {
+  let filter = 'all';
+  body.innerHTML = `<div class="row"><input id="aq" type="search" placeholder="ابحث" autocomplete="off"><button class="btn-primary" id="newp" style="flex:none">+ صنف</button></div>
+    <div class="seg" id="af" style="margin-top:8px">
+      <button data-f="all" aria-pressed="true">الكل</button><button data-f="review">سعر بحاجة مراجعة</button>
+      <button data-f="nobarcode">بدون باركود</button><button data-f="off">موقوف</button></div>
+    <div class="list" id="alist"></div>`;
+  const draw = () => {
+    const q = body.querySelector('#aq').value.trim().toLowerCase();
+    let list = S.products;
+    if (filter === 'review') list = list.filter(p => p.status === 'review_variant_price');
+    if (filter === 'nobarcode') list = list.filter(p => !p.barcode && !p.price_presets);
+    if (filter === 'off') list = list.filter(p => !visible(p));
+    if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q));
+    body.querySelector('#alist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => `
+      <button class="item" style="text-align:start" data-sku="${p.sku}">
+        <div class="row"><b>${esc(p.name)}</b><span class="num" style="text-align:end">${p.price_fils != null ? fmt(p.price_fils) : 'متغير'}</span></div>
+        <div class="muted" style="font-size:.8rem">${p.sku} · ${CATEGORIES.find(c => c.id === p.category)?.name ?? p.category} · ${STATUS_NAME[p.status] ?? p.status}${p.barcode ? ` · <span class="num">${esc(p.barcode)}</span>` : ''}</div>
+      </button>`).join('');
+  };
+  body.querySelector('#aq').addEventListener('input', draw);
+  body.querySelector('#af').addEventListener('click', e => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    filter = b.dataset.f; body.querySelectorAll('#af [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
+  });
+  body.querySelector('#alist').addEventListener('click', e => {
+    const b = e.target.closest('[data-sku]'); if (b) editProduct(S.products.find(p => p.sku === b.dataset.sku), draw);
+  });
+  body.querySelector('#newp').onclick = () => editProduct(null, draw);
+  draw();
+}
+
+function editProduct(p, after) {
+  const isNew = !p;
+  const back = openModal(`<h2>${isNew ? 'صنف جديد' : esc(p.name)} ${closeBtn}</h2>
+    <form id="pf">
+      <label>الاسم</label><input name="name" value="${esc(p?.name)}" required autocomplete="off">
+      <label>التصنيف</label><select name="category">${CATEGORIES.filter(c => c.id !== 'all').map(c => `<option value="${c.id}" ${p?.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}</select>
+      ${p?.price_presets ? '<p class="muted">سعر متغير: 0.050 / 0.100 / هدية</p>' : `<label>السعر (دينار)</label><input name="price" inputmode="decimal" class="num" value="${p?.price_fils != null ? fmt(p.price_fils) : ''}" required autocomplete="off">`}
+      <label>الباركود (امسحه وهو بهذا الحقل)</label>
+      <div class="row"><input name="barcode" data-scan-target class="num" value="${esc(p?.barcode)}" autocomplete="off"><button type="button" id="cam" style="flex:none">📷</button></div>
+      <label>الحالة</label><select name="status">
+        ${['confirmed', 'review_variant_price', 'inactive'].concat(p && !['confirmed', 'review_variant_price', 'inactive'].includes(p.status) ? [p.status] : [])
+          .map(s => `<option value="${s}" ${(p?.status ?? 'confirmed') === s ? 'selected' : ''}>${STATUS_NAME[s] ?? s}</option>`).join('')}</select>
+      <p class="warn" hidden></p>
+      <button class="btn-primary btn-big" style="margin-top:12px">حفظ</button>
+    </form>`, m => {
+    const form = m.querySelector('#pf');
+    form.barcode.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    m.querySelector('#cam').onclick = () => openScanner(code => { form.barcode.value = code; });
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const warn = form.querySelector('.warn');
+      const say = t => { warn.hidden = false; warn.textContent = t; };
+      let price = p?.price_fils ?? null;
+      if (!p?.price_presets) { price = parseJOD(form.price.value); if (price === null) return say('السعر مش صحيح'); }
+      const barcode = form.barcode.value.trim() || null;
+      const clash = barcode && S.products.find(x => x.barcode === barcode && x.sku !== p?.sku);
+      if (clash) return say(`الباركود مربوط بـ ${clash.name}`);
+      const sku = p?.sku ?? nextSku();
+      const category = form.category.value;
+      const updated = { ...(p || { units_per_pack: null, parent_sku: null }), sku, name: form.name.value.trim(), category, department: DEPT_OF(category), price_fils: price, barcode, status: form.status.value, updatedAt: nowISO() };
+      await db.putMany([{ store: 'products', value: updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: p.name, price_fils: p.price_fils, barcode: p.barcode, status: p.status } : null, after: { name: updated.name, price_fils: price, barcode, status: updated.status } })]);
+      await reload();
+      closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
+      toast('انحفظ');
+    });
+  });
+}
+function nextSku() {
+  const n = Math.max(0, ...S.products.map(p => parseInt(p.sku.replace(/\D/g, ''), 10) || 0)) + 1;
+  return `HF-${String(n).padStart(4, '0')}`;
+}
+
+const ROLE_NAME = { owner: 'مالك (صلاحية كاملة)', cashier: 'كاشير' };
+const activeOwners = () => S.users.filter(u => u.role === 'owner' && u.active);
+
+function adminUsers(body) {
+  const me = S.user;
+  const sorted = [...S.users].sort((a, b) => (b.id === me.id) - (a.id === me.id) || (a.role === 'owner' ? -1 : 1));
+  body.innerHTML = `<p class="muted">كل حساب إله اسم ورقم سري وصلاحية. المالك بيقدر يعدّل كل إشي بالمحل.</p>
+    <div class="list">${sorted.map(u => {
+      const lastOwner = u.role === 'owner' && u.active && activeOwners().length === 1;
+      return `<div class="item">
+      <div class="row"><b>${esc(u.name)}${u.id === me.id ? ' <span class="badge">حسابي</span>' : ''}</b>
+        <span class="muted">${ROLE_NAME[u.role]}${u.active ? '' : ' · موقوف'}</span></div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap">
+        <button data-rename="${u.id}">تغيير الاسم</button>
+        <button data-pin="${u.id}">تغيير الرقم السري</button>
+        <button data-role="${u.id}" ${lastOwner ? 'disabled title="لازم يضل مالك واحد على الأقل"' : ''}>${u.role === 'owner' ? 'خليه كاشير' : 'خليه مالك'}</button>
+        ${u.id !== me.id ? `<button data-toggle="${u.id}" ${lastOwner ? 'disabled' : ''}>${u.active ? 'إيقاف' : 'تفعيل'}</button>` : ''}
+      </div></div>`;
+    }).join('')}</div>
+    <h3>حساب جديد</h3>
+    <form id="nu"><label>الاسم</label><input name="uname" required autocomplete="off">
+      <label>الصلاحية</label><select name="role"><option value="cashier">كاشير</option><option value="owner">مالك (صلاحية كاملة)</option></select>
+      <label>رقم سري (4 أرقام أو أكثر)</label><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
+      <button class="btn-primary btn-big" style="margin-top:10px">إضافة</button></form>`;
+  body.querySelector('#nu').addEventListener('submit', async e => {
+    e.preventDefault();
+    const salt = uuid();
+    const f = e.target;
+    const u = { id: uuid(), name: f.uname.value.trim(), role: f.role.value, salt, pinHash: await hashPin(salt, f.pin.value), active: true, createdAt: nowISO() };
+    await db.putMany([{ store: 'users', value: u }, logEvent('user_add', { name: u.name, role: u.role })]);
+    await reload(); adminUsers(body); toast('انضاف');
+  });
+  body.querySelector('.list').addEventListener('click', async e => {
+    const rn = e.target.closest('[data-rename]');
+    if (rn) {
+      const u = S.users.find(x => x.id === rn.dataset.rename);
+      const name = await promptModal({ title: 'تغيير الاسم', label: `الاسم الحالي: ${u.name}`, value: u.name });
+      if (!name || name === u.name) return;
+      const updated = { ...u, name };
+      const writes = [{ store: 'users', value: updated }, logEvent('user_rename', { from: u.name, to: name })];
+      // Past invoices keep the name they were made under; only the open shift follows the new name.
+      if (S.shift?.userId === u.id) { S.shift = { ...S.shift, userName: name }; writes.push({ store: 'shifts', value: S.shift }); }
+      await db.putMany(writes);
+      if (S.user?.id === u.id) S.user = updated;
+      await reload(); adminUsers(body); toast('تغيّر الاسم');
+      return;
+    }
+    const rl = e.target.closest('[data-role]');
+    if (rl) {
+      const u = S.users.find(x => x.id === rl.dataset.role);
+      const role = u.role === 'owner' ? 'cashier' : 'owner';
+      if (u.role === 'owner' && activeOwners().length === 1) { toast('لازم يضل مالك واحد على الأقل', true); return; }
+      const msg = role === 'owner' ? `${esc(u.name)} رح يصير إله صلاحية كاملة: أسعار، حسابات، دين، نسخ احتياطية.` : `${esc(u.name)} رح يصير كاشير وبيحتاج رقم مالك للأشياء الحساسة.`;
+      if (!(await confirmModal('تغيير الصلاحية', msg, 'تأكيد'))) return;
+      const updated = { ...u, role };
+      await db.putMany([{ store: 'users', value: updated }, logEvent('user_role', { name: u.name, role })]);
+      if (S.user?.id === u.id) S.user = updated;
+      await reload(); adminUsers(body); toast('تغيّرت الصلاحية');
+      return;
+    }
+    const tg = e.target.closest('[data-toggle]');
+    if (tg) {
+      const u = S.users.find(x => x.id === tg.dataset.toggle);
+      if (u.role === 'owner' && u.active && activeOwners().length === 1) { toast('لازم يضل مالك واحد على الأقل', true); return; }
+      await db.putMany([{ store: 'users', value: { ...u, active: !u.active } }, logEvent('user_toggle', { name: u.name, active: !u.active })]);
+      await reload(); adminUsers(body); return;
+    }
+    const pb = e.target.closest('[data-pin]');
+    if (pb) {
+      const u = S.users.find(x => x.id === pb.dataset.pin);
+      const pin = await promptModal({ title: `رقم سري جديد لـ ${u.name}`, label: '4 إلى 8 أرقام' });
+      if (!pin) return;
+      if (!/^[0-9]{4,8}$/.test(pin)) { toast('الرقم لازم يكون 4 إلى 8 أرقام', true); return; }
+      const salt = uuid();
+      await db.putMany([{ store: 'users', value: { ...u, salt, pinHash: await hashPin(salt, pin) } }, logEvent('user_pin_change', { name: u.name })]);
+      await reload(); toast('تغيّر الرقم');
+    }
+  });
+}
+
+async function adminCustomers(body) {
+  const rows = await Promise.all(S.customers.map(async c => ({ c, bal: await customerBalance(c.id) })));
+  body.innerHTML = `<p class="muted">الأشخاص المسموحلهم بالدين. الأرصدة القديمة من قبل التشغيل مش مضافة.</p>
+    <div class="list">${rows.length ? rows.map(({ c, bal }) => `<div class="item"><div class="row">
+      <b>${esc(c.name)}</b><span>عليه <b class="num">${fmt(bal)}</b></span><span class="muted">السقف ${c.limitFils != null ? `<span class="num">${fmt(c.limitFils)}</span>` : 'بدون'}</span>
+      <button data-col="${c.id}" ${bal > 0 ? '' : 'disabled'}>تحصيل</button>
+      <button data-tog="${c.id}">${c.active ? 'إيقاف' : 'تفعيل'}</button></div></div>`).join('') : '<p class="muted">ما في حدا لسا</p>'}</div>
+    <h3>شخص جديد</h3>
+    <form id="nc"><label>الاسم</label><input name="name" required autocomplete="off">
+      <label>الهاتف (اختياري)</label><input name="phone" type="tel" class="num" autocomplete="off">
+      <label>سقف الدين بالدينار (فاضي = بدون سقف)</label><input name="limit" inputmode="decimal" class="num" autocomplete="off">
+      <button class="btn-primary btn-big" style="margin-top:10px">إضافة</button></form>`;
+  body.querySelector('#nc').addEventListener('submit', async e => {
+    e.preventDefault();
+    const lim = e.target.limit.value.trim();
+    const limitFils = lim === '' ? null : parseJOD(lim);
+    if (lim !== '' && limitFils === null) { toast('السقف مش صحيح', true); return; }
+    const c = { id: uuid(), name: e.target.name.value.trim(), phone: e.target.phone.value.trim() || null, limitFils, active: true, createdAt: nowISO() };
+    await db.putMany([{ store: 'customers', value: c }, logEvent('customer_add', { name: c.name, limitFils })]);
+    await reload(); adminCustomers(body);
+  });
+  body.querySelector('.list').addEventListener('click', async e => {
+    const tg = e.target.closest('[data-tog]');
+    if (tg) {
+      const c = S.customers.find(x => x.id === tg.dataset.tog);
+      await db.putMany([{ store: 'customers', value: { ...c, active: !c.active } }, logEvent('customer_toggle', { name: c.name, active: !c.active })]);
+      await reload(); adminCustomers(body); return;
+    }
+    const cb = e.target.closest('[data-col]');
+    if (!cb) return;
+    if (!S.shift) { toast('التحصيل بده شفت مفتوح', true); return; }
+    const c = S.customers.find(x => x.id === cb.dataset.col);
+    const bal = await customerBalance(c.id);
+    const fils = await promptModal({ title: `تحصيل من ${c.name}`, label: `عليه ${fmt(bal)} د.أ. كم دفع؟`, kind: 'money', value: fmt(bal) });
+    if (fils === null || fils <= 0) return;
+    if (fils > bal) { toast('المبلغ أكبر من الدين', true); return; }
+    const method = await chooseModal(`تحصيل ${fmt(fils)} د.أ`, [['cash', 'كاش (للدرج)'], ['cliq', 'كليك']]);
+    if (!method) return;
+    const col = { id: uuid(), shiftId: S.shift.id, customerId: c.id, customerName: c.name, fils, method, at: nowISO(), userId: S.user.id, userName: S.user.name };
+    await db.putMany([{ store: 'collections', value: col }, logEvent('collection', { customer: c.name, fils, method })]);
+    toast(`انسجل تحصيل ${fmt(fils)} (${METHOD_NAME[method]})`);
+    adminCustomers(body);
+  });
+}
+
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function adminBackup(body) {
+  body.innerHTML = `<p>البيانات محفوظة على هذا الجهاز. لحد ما نربط السحابة، نزّل نسخة احتياطية كل يوم وخزّنها برا الجهاز.</p>
+    <button class="btn-primary btn-big" id="bj">نسخة كاملة (JSON)</button>
+    <button class="btn-big" id="bc" style="margin-top:8px">المبيعات (CSV للإكسل)</button>
+    <button class="btn-big" id="br" style="margin-top:8px">استرجاع من نسخة (بيمسح الموجود)</button>`;
+  body.querySelector('#br').onclick = () => restoreFlow(true);
+  const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
+  body.querySelector('#bj').onclick = async () => download(`hufhuf-backup-${stamp()}.json`, JSON.stringify(await db.dumpAll(), null, 1), 'application/json');
+  body.querySelector('#bc').onclick = async () => {
+    const [sales, voids] = await Promise.all([db.all('sales'), db.all('voids')]);
+    const voided = new Set(voids.map(v => v.saleId));
+    const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [['رقم', 'التاريخ', 'الموظف', 'النوع', 'الدفع', 'ملغاة', 'الصنف', 'القسم', 'الكمية', 'سعر الحبة', 'المجموع']];
+    for (const s of sales.sort((a, b) => a.at.localeCompare(b.at))) for (const l of s.lines) {
+      rows.push([s.no, dtm(s.at), s.userName, s.kind === 'gift' ? 'هدية' : 'بيع', METHOD_NAME[s.method], voided.has(s.id) ? 'نعم' : '', l.name, l.department === 'tobacco' ? 'دخان' : 'بضاعة', l.qty, fmt(l.unitFils), fmt(l.qty * l.unitFils)]);
+    }
+    download(`hufhuf-sales-${stamp()}.csv`, '﻿' + rows.map(r => r.map(q).join(',')).join('\n'), 'text/csv');
+  };
+}
+
+// Restore a JSON backup. On a device with data the owner has already passed the PIN (admin).
+function restoreFlow(hasData) {
+  const input = document.createElement('input');
+  input.type = 'file'; input.accept = 'application/json,.json';
+  input.onchange = async () => {
+    const file = input.files[0]; if (!file) return;
+    let dump;
+    try { dump = JSON.parse(await file.text()); } catch { toast('الملف مش نسخة احتياطية صحيحة', true); return; }
+    if (!db.isBackup(dump)) { toast('الملف مش نسخة احتياطية من هُفهف', true); return; }
+    const body = `النسخة فيها ${dump.sales.length} فاتورة، ${dump.users.length} مستخدم، ${dump.products.length} صنف، ${dump.shifts.length} شفت.`
+      + (hasData ? '<br><b>كل البيانات الموجودة على هذا الجهاز رح تنمسح وتنستبدل.</b>' : '');
+    if (!(await confirmModal('استرجاع نسخة', body, 'استرجاع', hasData))) return;
+    await restoreDump(dump);
+  };
+  input.click();
+}
+async function restoreDump(dump) {
+  await db.replaceAll(dump);
+  $('#modal-root').innerHTML = '';
+  S.cart = []; S.user = null;
+  await reload();
+  toast('رجعت البيانات');
+  if (!S.users.length) renderSetup(); else renderLogin();
+}
+window.__hufhufRestore = restoreDump; // used by automated tests only
+
+init();
