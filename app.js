@@ -157,34 +157,25 @@ function chooseModal(title, options) {
 }
 
 /* ---------- PIN ---------- */
+// PIN field that opens the phone's own number pad (inputmode=numeric).
 function keypadHTML(okText) {
-  return `<div class="pin-dots" aria-hidden="true"></div>
-    <div class="keypad">
-      ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button type="button" data-key="${n}">${n}</button>`).join('')}
-      <button type="button" data-key="del" aria-label="مسح">⌫</button>
-      <button type="button" data-key="0">0</button>
-      <button type="button" class="btn-primary" data-key="ok">${esc(okText)}</button>
-    </div>`;
+  return `<form class="pin-form">
+      <label>الرقم السري</label>
+      <input class="pin-input num" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8"
+        autocomplete="off" enterkeyhint="go" aria-label="الرقم السري">
+      <button class="btn-primary btn-big" style="margin-top:10px">${esc(okText)}</button>
+    </form>`;
 }
 function bindKeypad(root, onSubmit) {
-  let pin = '';
-  const dots = root.querySelector('.pin-dots');
-  const draw = () => { dots.innerHTML = Array.from({ length: Math.max(4, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join(''); };
-  draw();
-  const press = k => {
-    if (k === 'del') pin = pin.slice(0, -1);
-    else if (k === 'ok') { onSubmit(pin, () => { pin = ''; draw(); }); return; }
-    else if (pin.length < 8) pin += k;
-    draw();
-  };
-  root.addEventListener('click', e => { const b = e.target.closest('[data-key]'); if (b) press(b.dataset.key); });
-  const onKey = e => {
-    if (!root.isConnected) { document.removeEventListener('keydown', onKey); return; }
-    if (/^[0-9]$/.test(e.key)) press(e.key);
-    else if (e.key === 'Backspace') press('del');
-    else if (e.key === 'Enter') { e.preventDefault(); press('ok'); }
-  };
-  document.addEventListener('keydown', onKey);
+  const form = root.querySelector('.pin-form');
+  const input = form.querySelector('.pin-input');
+  input.addEventListener('input', () => { input.value = input.value.replace(/\D/g, ''); });
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    onSubmit(input.value, () => { input.value = ''; input.focus(); });
+  });
+  setTimeout(() => input.focus(), 50);
+  return input;
 }
 async function checkPin(user, pin) {
   return user && user.active && (await hashPin(user.salt, pin)) === user.pinHash;
@@ -262,16 +253,18 @@ function renderLogin(selectedId) {
   const shiftNote = S.shift ? `<p class="muted">في شفت مفتوح لـ <b>${esc(S.shift.userName)}</b> من ${tm(S.shift.openedAt)}</p>` : '';
   $('#app').innerHTML = `<div class="center"><div class="card" id="login">
     <div class="brand">${brandName()}<small>مين بيشتغل؟</small></div>${shiftNote}
-    <div class="user-pick">${users.map(u => `<button data-user="${u.id}" aria-pressed="${u.id === sel}">${esc(u.name)}${u.role === 'owner' ? ' <span class="badge">مالك</span>' : ''}</button>`).join('')}</div>
+    <div class="user-pick">${users.map(u => `<button data-user="${u.id}" aria-pressed="${u.id === sel}">${esc(u.name)}</button>`).join('')}</div>
     ${keypadHTML('دخول')}
   </div></div>`;
   const card = $('#login');
+  let pinInput;
   card.querySelector('.user-pick').addEventListener('click', e => {
     const b = e.target.closest('[data-user]'); if (!b) return;
     sel = b.dataset.user;
     card.querySelectorAll('[data-user]').forEach(x => x.setAttribute('aria-pressed', x.dataset.user === sel));
+    pinInput.focus(); // tapping a name opens the phone's number pad straight away
   });
-  bindKeypad(card, async (pin, reset) => {
+  pinInput = bindKeypad(card, async (pin, reset) => {
     const u = S.users.find(x => x.id === sel);
     if (!u) { toast('اختار اسمك أول', true); return; }
     if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }

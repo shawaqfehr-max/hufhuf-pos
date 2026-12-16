@@ -49,6 +49,7 @@ h1, h2, h3 { margin: 0 0 8px; }
 .pin-dots { display: flex; justify-content: center; gap: 10px; margin: 12px 0; min-height: 18px; }
 .pin-dots span { width: 14px; height: 14px; border-radius: 50%; background: var(--line); }
 .pin-dots span.on { background: var(--bean); }
+.pin-input { font-size: 1.6rem; text-align: center; letter-spacing: .5em; min-height: 56px; }
 .keypad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .keypad button { min-height: 58px; font-size: 1.4rem; font-weight: 600; }
 
