@@ -208,7 +208,7 @@ async function reload() {
 }
 
 async function init() {
-  try { await navigator.storage?.persist?.(); } catch { /* not critical */ }
+  try { S.persisted = await navigator.storage?.persist?.(); } catch { /* not critical */ }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   if (!(await db.getMeta('seeded'))) {
     await db.putMany(SEED_PRODUCTS.map(p => ({ store: 'products', value: { ...p, updatedAt: nowISO() } })));
@@ -218,11 +218,37 @@ async function init() {
   if (!S.users.length) renderSetup(); else renderLogin();
 }
 
+/* ---------- where the app is opened: data only stays in a real browser ---------- */
+const UA = navigator.userAgent;
+const IN_APP = /FBAN|FBAV|FB_IAB|Instagram|WhatsApp|Snapchat|TikTok|Line\/|; wv\)/i.test(UA);
+const IS_IOS = /iPhone|iPad|iPod/.test(UA);
+const IS_ANDROID = /Android/.test(UA);
+const STANDALONE = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function storageWarningHTML() {
+  if (IN_APP) {
+    const chrome = IS_ANDROID
+      ? `<a class="btn-primary btn-big" style="display:block;text-align:center;text-decoration:none" href="intent://${location.host}${location.pathname}#Intent;scheme=https;package=com.android.chrome;end">افتح بـ Chrome</a>`
+      : '';
+    return `<div class="alert"><b>⚠️ انت فاتح الرابط من جوا تطبيق (واتساب أو انستغرام…)</b>
+      <p>هون المعلومات بتنمسح كل مرة. افتح الرابط بـ ${IS_IOS ? 'Safari' : 'Chrome'}: كبسة على ⋮ أو ⋯ فوق، وبعدين "فتح في المتصفح".</p>${chrome}</div>`;
+  }
+  if (IS_IOS && !STANDALONE) {
+    return `<div class="alert"><b>📌 على الآيفون:</b>
+      <p>كبسة زر المشاركة ⬆️ تحت، وبعدين "إضافة إلى الشاشة الرئيسية"، وافتح التطبيق دايماً من الأيقونة. المعلومات اللي بتنحط من Safari غير اللي بتنحط من الأيقونة.</p></div>`;
+  }
+  if (S.persisted === false && !STANDALONE) {
+    return `<div class="alert"><b>📌 عشان المعلومات تضل محفوظة:</b>
+      <p>ثبّت التطبيق: من قائمة Chrome ⋮ اختار "إضافة إلى الشاشة الرئيسية" أو "تثبيت التطبيق"، وافتحه دايماً من الأيقونة. ولا تفتحه بوضع التصفح الخفي.</p></div>`;
+  }
+  return '';
+}
+
 /* ---------- setup (first run) ---------- */
 function renderSetup() {
   S.screen = 'setup';
   $('#app').innerHTML = `<div class="center"><form class="card" id="setup">
     <div class="brand">${brandName()}<small>تجهيز أول مرة</small></div>
+    ${storageWarningHTML()}
     <p class="muted">بنعمل حساب المالك. الرقم السري بيلزم للخصومات وتعديل الأسعار والمخزون والبيع بالدين.</p>
     <label>اسم المالك</label><input name="name" required autocomplete="off">
     <label>الرقم السري (4 أرقام أو أكثر)</label><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
@@ -520,27 +546,79 @@ function pickProduct(title) {
   });
 }
 
-/* ---------- camera scanner (Android Chrome has BarcodeDetector) ---------- */
+/* ---------- camera scanner ----------
+   Uses the phone's built-in reader when it has one (Android Chrome); otherwise the bundled
+   ZXing reader (vendor/zxing.min.js), so iPhone and other browsers work too. */
+let zxingLoad;
+function loadZXing() {
+  if (window.ZXing) return Promise.resolve(window.ZXing);
+  zxingLoad ||= new Promise((ok, fail) => {
+    const s = document.createElement('script');
+    s.src = 'vendor/zxing.min.js';
+    s.onload = () => ok(window.ZXing);
+    s.onerror = () => { zxingLoad = null; fail(new Error('zxing')); };
+    document.head.appendChild(s);
+  });
+  return zxingLoad;
+}
+async function makeDetector() {
+  const formats = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'];
+  if ('BarcodeDetector' in window) {
+    try {
+      const supported = await BarcodeDetector.getSupportedFormats();
+      if (formats.some(f => supported.includes(f))) {
+        const d = new BarcodeDetector({ formats: formats.filter(f => supported.includes(f)) });
+        return async video => (await d.detect(video).catch(() => []))[0]?.rawValue || null;
+      }
+    } catch { /* fall back to ZXing */ }
+  }
+  const Z = await loadZXing();
+  const hints = new Map();
+  hints.set(Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A,
+    Z.BarcodeFormat.UPC_E, Z.BarcodeFormat.CODE_128, Z.BarcodeFormat.CODE_39, Z.BarcodeFormat.QR_CODE]);
+  hints.set(Z.DecodeHintType.TRY_HARDER, true);
+  const reader = new Z.MultiFormatReader();
+  reader.setHints(hints);
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return async video => {
+    const w = video.videoWidth, h = video.videoHeight;
+    if (!w || !h) return null;
+    // Read the middle band of the picture, where the guide line is: faster and more reliable.
+    const bandH = Math.round(h * 0.5), y0 = Math.round((h - bandH) / 2);
+    canvas.width = w; canvas.height = bandH;
+    ctx.drawImage(video, 0, y0, w, bandH, 0, 0, w, bandH);
+    try {
+      const lum = new Z.HTMLCanvasElementLuminanceSource(canvas);
+      return reader.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(lum))).getText();
+    } catch { return null; } finally { reader.reset(); }
+  };
+}
 async function openScanner(onCode) {
-  if (!('BarcodeDetector' in window)) { toast('الكاميرا مش مدعومة على هذا المتصفح. استعمل السكانر أو Chrome على أندرويد', true); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { toast('المتصفح هذا ما بيسمح بالكاميرا. افتح الرابط بـ Chrome أو Safari', true); return; }
   let stream, timer, stopped = false;
-  const stop = () => { stopped = true; clearInterval(timer); stream?.getTracks().forEach(t => t.stop()); };
-  const back = openModal(`<h2>امسح الباركود ${closeBtn}</h2><video class="scan" playsinline muted></video><p class="muted">قرّب الباركود من الكاميرا</p>`);
+  const stop = () => { stopped = true; clearTimeout(timer); stream?.getTracks().forEach(t => t.stop()); };
+  const back = openModal(`<h2>امسح الباركود ${closeBtn}</h2>
+    <div class="scan-wrap"><video class="scan" playsinline muted autoplay></video><div class="scan-line"></div></div>
+    <p class="muted">خلّي الباركود على الخط الأحمر وثبّت الموبايل</p>`);
   back._onClose = stop;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
     if (stopped) { stop(); return; }
     const video = back.querySelector('video');
     video.srcObject = stream; await video.play();
-    const detector = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'] });
-    timer = setInterval(async () => {
-      if (stopped || video.readyState < 2) return;
-      const codes = await detector.detect(video).catch(() => []);
-      if (codes.length) { const c = codes[0].rawValue; closeModal(back); onCode(c); }
-    }, 250);
-  } catch {
+    const detect = await makeDetector();
+    const tick = async () => {
+      if (stopped) return;
+      const code = video.readyState >= 2 ? await detect(video) : null;
+      if (stopped) return;
+      if (code) { navigator.vibrate?.(80); closeModal(back); onCode(code); return; }
+      timer = setTimeout(tick, 150);
+    };
+    tick();
+  } catch (e) {
     closeModal(back);
-    toast('ما قدرنا نفتح الكاميرا. اسمح للمتصفح يستعملها', true);
+    toast(e?.name === 'NotAllowedError' ? 'الكاميرا مرفوضة. اسمح للموقع يستعمل الكاميرا من إعدادات المتصفح' : 'ما قدرنا نفتح الكاميرا', true);
   }
 }
 
