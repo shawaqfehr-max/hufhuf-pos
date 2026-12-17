@@ -22,7 +22,9 @@ function load() { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } 
 function save() { if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session)); else localStorage.removeItem(SESSION_KEY); }
 function emit() { listeners.forEach(fn => { try { fn(state); } catch { /* ignore */ } }); }
 export function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
-export const account = () => session ? { email: session.email, uid: session.uid } : null;
+// uid = this device's sign-in; shop = whose data it works on (the owner's account, or the shop a staff link joined).
+export const account = () => session ? { email: session.email || null, uid: session.uid, shop: session.shop || session.uid, staff: Boolean(session.staff) } : null;
+const shopId = () => session.shop || session.uid;
 
 /* ---------- sign-in (Firebase Auth REST) ---------- */
 const AUTH_ERRORS = {
@@ -59,6 +61,46 @@ export async function signIn(email, password) {
   return account();
 }
 
+// Staff devices: a join link carries an invite code. The device signs in with no email or password
+// (Firebase anonymous sign-in), records itself as a member of the shop the code points at, then syncs.
+export async function joinWithCode(code) {
+  if (!configured()) throw new Error('الحفظ السحابي مش مجهز');
+  code = String(code || '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{6,20}$/.test(code)) throw new Error('الكود مش صحيح');
+  const r = await post(`https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${FIREBASE.apiKey}`, { returnSecureToken: true });
+  session = { email: null, uid: r.localId, idToken: r.idToken, refreshToken: r.refreshToken,
+    expires: Date.now() + (+r.expiresIn - 60) * 1000, pulled: {}, lastSync: null, staff: true };
+  try {
+    const inv = await rest('GET', `/invites/${code}`);
+    const shop = inv?.fields?.shop?.stringValue;
+    if (!shop) throw new Error('bad invite');
+    await fs(':commit', { writes: [{ update: { name: `${root()}/shops/${shop}/members/${session.uid}`,
+      fields: { code: { stringValue: code }, at: { timestampValue: new Date().toISOString() }, ua: { stringValue: navigator.userAgent.slice(0, 120) } } } }] });
+    session.shop = shop;
+  } catch (e) {
+    session = null; save(); emit();
+    throw new Error(e.status === 404 || e.status === 403 || e.message === 'bad invite' ? 'الرابط مش شغال أو انلغى. اطلب رابط جديد من المالك' : e.message);
+  }
+  save(); emit();
+  return account();
+}
+
+// Owner: make a new staff link (the old one stops working for new devices) and list joined devices.
+export async function newInvite(oldCode) {
+  const code = Array.from(crypto.getRandomValues(new Uint8Array(10)), b => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('');
+  const writes = [{ update: { name: `${root()}/invites/${code}`, fields: { shop: { stringValue: session.uid }, at: { timestampValue: new Date().toISOString() } } } }];
+  if (oldCode) writes.push({ delete: `${root()}/invites/${oldCode}` });
+  await fs(':commit', { writes });
+  return code;
+}
+export async function members() {
+  const r = await rest('GET', `/shops/${session.uid}/members?pageSize=100`);
+  return (r.documents || []).map(d => ({ id: d.name.split('/').pop(), code: d.fields?.code?.stringValue, at: d.fields?.at?.timestampValue, ua: d.fields?.ua?.stringValue || '' }));
+}
+export async function removeMember(id) {
+  await fs(':commit', { writes: [{ delete: `${root()}/shops/${session.uid}/members/${id}` }] });
+}
+
 export function signOut() {
   session = null; save();
   state.lastSync = null; state.error = null;
@@ -78,7 +120,8 @@ async function token() {
 
 /* ---------- Firestore REST ---------- */
 const base = () => `https://firestore.googleapis.com/v1/projects/${FIREBASE.projectId}/databases/(default)/documents`;
-const shopPath = () => `projects/${FIREBASE.projectId}/databases/(default)/documents/shops/${session.uid}`;
+const root = () => `projects/${FIREBASE.projectId}/databases/(default)/documents`;
+const shopPath = () => `${root()}/shops/${shopId()}`;
 const docId = key => encodeURIComponent(String(key)).replace(/\./g, '%2E');
 
 async function fs(path, body) {
@@ -92,6 +135,13 @@ async function fs(path, body) {
     const msg = Array.isArray(json) ? json[0]?.error?.message : json?.error?.message;
     throw new Error(res.status === 403 ? 'السحابة رفضت: تأكد من الحساب' : (msg || `HTTP ${res.status}`));
   }
+  return json;
+}
+
+async function rest(method, path) {
+  const res = await fetch(`${base()}${path}`, { method, headers: { Authorization: `Bearer ${await token()}` } });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) { const err = new Error(json?.error?.message || `HTTP ${res.status}`); err.status = res.status; throw err; }
   return json;
 }
 
@@ -124,7 +174,7 @@ async function pull() {
   for (const store of [...db.SYNC_STORES, 'meta']) {
     let since = session.pulled?.[store] || '1970-01-01T00:00:00Z';
     for (;;) {
-      const rows = await fs(`/shops/${session.uid}:runQuery`, {
+      const rows = await fs(`/shops/${shopId()}:runQuery`, {
         structuredQuery: {
           from: [{ collectionId: store }],
           where: { fieldFilter: { field: { fieldPath: 't' }, op: 'GREATER_THAN', value: { timestampValue: since } } },

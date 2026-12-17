@@ -142,3 +142,15 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 }
 .topbar .cloud { color: #fff; font-size: .85rem; white-space: nowrap; opacity: .9; }
 .topbar .cloud.bad { color: #ffb4a8; }
+
+/* owner dashboard */
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; margin: 10px 0; }
+.tile { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; display: flex; flex-direction: column; gap: 2px; background: #fff; }
+.tile b { font-size: 1.25rem; }
+.tile small { color: var(--muted); font-size: .78rem; }
+.tile.good { border-color: var(--good); background: color-mix(in srgb, var(--good) 8%, #fff); }
+.tile.bad { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, #fff); }
+.ptable { width: 100%; border-collapse: collapse; font-size: .82rem; margin-bottom: 8px; display: block; overflow-x: auto; }
+.ptable th, .ptable td { padding: 6px 5px; border-bottom: 1px solid var(--line); text-align: start; white-space: nowrap; }
+.ptable th { color: var(--muted); font-weight: 600; }
+.up { color: var(--good); } .down { color: var(--bad); }

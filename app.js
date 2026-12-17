@@ -216,9 +216,29 @@ async function init() {
     await db.setMeta('seeded', nowISO());
   }
   await reload();
-  if (!S.users.length) renderSetup(); else renderLogin();
+  const join = location.hash.match(/join=([A-Za-z0-9]+)/)?.[1];
+  if (join) history.replaceState(null, '', location.pathname + location.search);
+  if (join && !sync.account()) await joinShop(join);
+  else if (!S.users.length) renderSetup(); else renderLogin();
   sync.onChange(drawCloud);
   sync.start(onCloudChanges);
+}
+
+// Staff link: https://…/#join=CODE (or the code typed on the setup screen). After this the device
+// keeps the shop's data, so the link opens straight to the list of names.
+async function joinShop(raw) {
+  const code = (String(raw).match(/join=([A-Za-z0-9]+)/)?.[1] || String(raw)).trim();
+  $('#app').innerHTML = `<div class="center"><div class="card"><div class="brand">${brandName()}<small>عم نربط الجهاز بالمحل…</small></div></div></div>`;
+  try {
+    await sync.joinWithCode(code);
+    await sync.syncNow();
+    if (sync.state.error) throw new Error(sync.state.error);
+    await reload();
+    toast('انربط الجهاز بالمحل ✓');
+  } catch (e) {
+    toast(e.message || 'ما زبط الربط', true);
+  }
+  if (S.users.length) renderLogin(); else renderSetup();
 }
 
 // Another device's changes arrived: refresh what is on screen without losing the cart.
@@ -277,8 +297,13 @@ function renderSetup() {
     <p class="warn" hidden></p>
     <button class="btn-primary btn-big" style="margin-top:14px">ابدأ</button>
     <button type="button" class="btn-ghost btn-big" id="restore">عندي نسخة احتياطية: استرجعها</button>
-    ${sync.configured() ? '<button type="button" class="btn-ghost btn-big" id="cloud-restore">☁️ عندي حساب سحابي: رجّع معلوماتي</button>' : ''}
+    ${sync.configured() ? `<button type="button" class="btn-ghost btn-big" id="join-code">👥 أنا موظف: عندي رابط أو كود من المالك</button>
+      <button type="button" class="btn-ghost btn-big" id="cloud-restore">☁️ عندي حساب سحابي: رجّع معلوماتي</button>` : ''}
   </form></div>`;
+  $('#join-code')?.addEventListener('click', async () => {
+    const v = await promptModal({ title: 'رابط أو كود الموظفين', label: 'الصق الرابط اللي بعته المالك، أو اكتب الكود', okText: 'ربط' });
+    if (v) joinShop(v);
+  });
   $('#restore').onclick = () => restoreFlow(false);
   $('#cloud-restore')?.addEventListener('click', () => cloudSignInModal(true));
   $('#setup').addEventListener('submit', async e => {
@@ -765,7 +790,7 @@ function openPayment() {
 }
 
 async function saveSale({ kind, method, payments, tendered, change, customerId, approvedBy, note }) {
-  const lines = S.cart.map(l => ({ sku: l.sku, name: l.name, category: l.category, department: l.department, qty: l.qty, unitFils: kind === 'gift' ? 0 : l.unitFils, listFils: l.listFils, note: l.note, gift: kind === 'gift' || l.gift, overriddenBy: l.overriddenBy }));
+  const lines = S.cart.map(l => ({ sku: l.sku, name: l.name, category: l.category, department: l.department, qty: l.qty, unitFils: kind === 'gift' ? 0 : l.unitFils, listFils: l.listFils, note: l.note, gift: kind === 'gift' || l.gift, overriddenBy: l.overriddenBy, costFils: S.products.find(p => p.sku === l.sku)?.cost_fils ?? null }));
   const dept = { tobacco: 0, goods: 0 };
   for (const l of lines) dept[l.department] += l.qty * l.unitFils;
   const total = dept.tobacco + dept.goods;
@@ -954,6 +979,42 @@ function showClosed(shift) {
     <span><b>الفرق</b></span><span class="num"><b>${fmt(shift.diffFils)}</b></span></div>
     <button class="btn-primary btn-big" id="ok">تمام</button></div></div>`;
   $('#ok').onclick = () => renderPOS(); // stays logged in, with no shift open
+}
+
+const INVITE_KEY = 'hufhuf-invite';
+function staffLinkSection(box) {
+  const link = code => `${location.origin}${location.pathname}#join=${code}`;
+  const draw = async () => {
+    const code = localStorage.getItem(INVITE_KEY);
+    box.innerHTML = `<hr><h3>👥 رابط الموظفين</h3>
+      <p class="muted">ابعت هالرابط لكل موظف. أول ما يفتحه، الجهاز بينربط بالمحل وبتطلعله أسماءكم على طول، وبيضل محفوظ. على الآيفون: يفتحه من Safari، ولو بده أيقونة على الشاشة يضيفها، وإذا ما طلعت الأسماء من الأيقونة يكتب الكود من شاشة "تجهيز أول مرة".</p>
+      ${code ? `<div class="kv"><span>الكود</span><span class="num" dir="ltr">${code}</span></div>
+        <input readonly dir="ltr" value="${esc(link(code))}" id="inv-link" style="font-size:.8rem">
+        <div class="row" style="margin-top:8px"><button id="inv-copy">نسخ الرابط</button><button id="inv-wa">واتساب</button></div>
+        <button class="btn-ghost" id="inv-new" style="width:100%;margin-top:8px">رابط جديد (القديم بيوقف للأجهزة الجديدة)</button>`
+        : '<button class="btn-primary btn-big" id="inv-new">اعمل رابط للموظفين</button>'}
+      <h3 style="margin-top:14px">الأجهزة المربوطة</h3><div class="list" id="inv-devs"><p class="muted">عم نحمّل…</p></div>`;
+    box.querySelector('#inv-wa')?.addEventListener('click', () => window.open(`https://wa.me/?text=${encodeURIComponent('رابط كاشير ' + SHOP.name + ': ' + link(code))}`, '_blank', 'noopener'));
+    box.querySelector('#inv-copy')?.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(link(code)); toast('انسخ الرابط'); } catch { box.querySelector('#inv-link').select(); }
+    });
+    box.querySelector('#inv-new').onclick = async () => {
+      if (code && !(await confirmModal('رابط جديد', 'الأجهزة اللي انربطت بتضل شغالة. الرابط القديم بيوقف للأجهزة الجديدة.', 'اعمل رابط جديد'))) return;
+      try { localStorage.setItem(INVITE_KEY, await sync.newInvite(code)); draw(); } catch (e) { toast(e.message, true); }
+    };
+    try {
+      const devs = await sync.members();
+      box.querySelector('#inv-devs').innerHTML = devs.length ? devs.map(d => `<div class="item"><div class="row">
+          <span>${/iPhone|iPad/.test(d.ua) ? '📱 آيفون' : /Android/.test(d.ua) ? '📱 أندرويد' : '💻 جهاز'} <span class="muted" style="font-size:.8rem">${d.at ? dtm(d.at) : ''}</span></span>
+          <button class="btn-ghost" data-rm="${d.id}" style="flex:none">فصل</button></div></div>`).join('') : '<p class="muted">ولا جهاز لسا.</p>';
+      box.querySelector('#inv-devs').onclick = async e => {
+        const b = e.target.closest('[data-rm]'); if (!b) return;
+        if (!(await confirmModal('فصل الجهاز', 'هالجهاز ما رح يقدر يحفظ أو ينزّل من السحابة بعد هيك.', 'فصل', true))) return;
+        await sync.removeMember(b.dataset.rm); draw();
+      };
+    } catch (e) { box.querySelector('#inv-devs').innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
+  };
+  draw();
 }
 
 /* ---------- purchases (goods and coffee supplies) and expenses (water, gas...) ----------
@@ -1191,10 +1252,177 @@ function purchaseLine(p, barcode = null) {
   });
 }
 
+/* ---------- stock (owner only): first count by hand, then sales and purchases move it ----------
+   Stock of an item = the sum of its stock_moves (counts, purchases, sales, cancels). An item counts as
+   "counted" once the owner has entered a number for it at least once. */
+async function stockLevels() {
+  const lv = new Map();
+  for (const m of await db.all('stock_moves')) {
+    const r = lv.get(m.sku) || { qty: 0, counted: false, lastCountAt: null };
+    r.qty += m.qty;
+    if (m.reason === 'count') { r.counted = true; if (!r.lastCountAt || m.at > r.lastCountAt) r.lastCountAt = m.at; }
+    lv.set(m.sku, r);
+  }
+  return lv;
+}
+const LOW_STOCK = 3;
+function parseCount(v) {
+  const s = String(v ?? '').trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[٫,]/g, '.');
+  if (s === '') return undefined;
+  const n = Number(s);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function adminStock(body) {
+  let filter = 'all', lv = new Map();
+  body.innerHTML = `<p class="muted">اكتب العدد الموجود فعلياً جنب كل صنف واكبس حفظ. أول مرة بتعدّ كل إشي، وبعدها البيع والمشتريات بيحرّكوا المخزون لحالهم، وإنت بتصلّح لما تعدّ.</p>
+    <input id="sq" type="search" placeholder="ابحث" autocomplete="off">
+    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="low">خلص أو قرب يخلص</button><button data-f="new">ما انعدّ لسا</button></div>
+    <div id="slist" class="list"></div>
+    <button class="btn-primary btn-big" id="ssave" style="position:sticky;bottom:0">حفظ العدّ</button>`;
+  const typed = new Map();  // sku -> typed text, kept while filtering
+  const draw = () => {
+    const q = body.querySelector('#sq').value.trim().toLowerCase();
+    let list = S.products.filter(p => p.status !== 'inactive' && p.status !== 'inactive_planned' && !p.price_presets);
+    if (q) list = list.filter(p => p.name.toLowerCase().includes(q));
+    if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.counted && lv.get(p.sku).qty <= LOW_STOCK);
+    if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
+    body.querySelector('#slist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => {
+      const r = lv.get(p.sku);
+      const now = r?.counted ? `<span class="num ${r.qty <= LOW_STOCK ? 'down' : ''}">${qtyFmt(r.qty)}</span>` : '<span class="muted">ما انعدّ</span>';
+      return `<div class="item"><div class="row" style="align-items:center">
+        <div><b>${esc(p.name)}</b>${p.status === 'supply' ? ' <span class="badge">مواد</span>' : ''}<div class="muted" style="font-size:.8rem">بالنظام: ${now}</div></div>
+        <input data-sku="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(typed.get(p.sku) ?? '')}" style="max-width:90px" autocomplete="off"></div></div>`;
+    }).join('');
+  };
+  body.querySelector('#sq').addEventListener('input', draw);
+  body.querySelector('#slist').addEventListener('input', e => { const i = e.target.closest('[data-sku]'); if (i) typed.set(i.dataset.sku, i.value); });
+  body.querySelector('#sf').addEventListener('click', e => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    filter = b.dataset.f; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
+  });
+  body.querySelector('#ssave').onclick = async () => {
+    const at = nowISO(), ops = [], bad = [];
+    for (const [sku, text] of typed) {
+      const n = parseCount(text);
+      if (n === undefined) continue;
+      const p = S.products.find(x => x.sku === sku);
+      if (n === null) { bad.push(p?.name ?? sku); continue; }
+      const cur = lv.get(sku)?.qty ?? 0;
+      ops.push({ store: 'stock_moves', value: { id: uuid(), at, sku, qty: n - cur, reason: 'count', counted: n, userId: S.user.id, userName: S.user.name } });
+    }
+    if (bad.length) { toast(`رقم مش صحيح: ${bad.join('، ')}`, true); return; }
+    if (!ops.length) { toast('ما كتبت ولا عدد', true); return; }
+    ops.push(logEvent('stock_count', { items: ops.map(o => ({ sku: o.value.sku, counted: o.value.counted, diff: o.value.qty })) }));
+    await db.putMany(ops);
+    typed.clear(); lv = await stockLevels(); draw();
+    toast(`انحفظ عدّ ${ops.length - 1} صنف`);
+  };
+  stockLevels().then(x => { lv = x; draw(); });
+}
+
+/* ---------- performance dashboard (owner only) ----------
+   Profit per item = what it sold for minus what it cost. Cost comes from the purchase price
+   (or the cost the owner typed on the item), as it was at the time of each sale when known. */
+const pctFmt = (a, b) => b ? `${Math.round(a * 1000 / b) / 10}%` : '—';
+const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
+
+async function adminPerf(body) {
+  let period = 'month';
+  body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
+  const [sales, voids, exps, shifts] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts')]);
+  const voided = new Set(voids.map(v => v.saleId));
+  const bySku = new Map(S.products.map(p => [p.sku, p]));
+  const since = () => {
+    const d = new Date();
+    if (period === 'today') { d.setHours(0, 0, 0, 0); return d.toISOString(); }
+    if (period === 'week') { d.setDate(d.getDate() - 7); return d.toISOString(); }
+    if (period === 'month') { return new Date(d.getFullYear(), d.getMonth(), 1).toISOString(); }
+    return '';
+  };
+  const draw = () => {
+    const from = since();
+    const items = new Map(), cats = new Map(), staff = new Map();
+    let rev = 0, revKnown = 0, cogs = 0, giftCost = 0, giftList = 0, invoices = 0;
+    for (const s of sales) {
+      if (s.at < from || voided.has(s.id)) continue;
+      const u = staff.get(s.userName) || { name: s.userName, inv: 0, rev: 0, profit: 0, gifts: 0, overrides: 0, voids: 0, short: 0, shifts: 0 };
+      if (s.kind !== 'gift') { u.inv++; invoices++; }
+      for (const l of s.lines) {
+        const p = bySku.get(l.sku);
+        const unitCost = l.costFils ?? p?.cost_fils ?? null;
+        const lineRev = l.qty * l.unitFils;
+        const lineCost = unitCost == null ? null : Math.round(l.qty * unitCost);
+        const it = items.get(l.sku) || { name: l.name, cat: l.category, qty: 0, rev: 0, cost: 0, known: true, gifts: 0 };
+        it.qty += l.qty; it.rev += lineRev;
+        if (lineCost == null) it.known = false; else it.cost += lineCost;
+        if (l.gift) { it.gifts += l.qty; giftList += l.qty * l.listFils; if (lineCost != null) giftCost += lineCost; }
+        items.set(l.sku, it);
+        rev += lineRev; u.rev += lineRev;
+        if (lineCost != null) { cogs += lineCost; revKnown += lineRev; u.profit += lineRev - lineCost; }
+        if (l.gift) u.gifts += l.qty * l.listFils;
+        if (l.overriddenBy) u.overrides++;
+        const c = cats.get(l.category) || { rev: 0, cost: 0, revKnown: 0 };
+        c.rev += lineRev; if (lineCost != null) { c.cost += lineCost; c.revKnown += lineRev; }
+        cats.set(l.category, c);
+      }
+      staff.set(s.userName, u);
+    }
+    const saleUser = new Map(sales.map(s => [s.id, s.userName]));
+    for (const v of voids) if (v.at >= from) { const u = staff.get(saleUser.get(v.saleId)); if (u) u.voids++; }
+    for (const sh of shifts) if (sh.closedAt && sh.closedAt >= from) {
+      const u = staff.get(sh.userName) || { name: sh.userName, inv: 0, rev: 0, profit: 0, gifts: 0, overrides: 0, voids: 0, short: 0, shifts: 0 };
+      u.shifts++; u.short += sh.diffFils || 0; staff.set(sh.userName, u);
+    }
+    const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
+    const gross = revKnown - cogs, net = gross - expTotal;
+    const unknownRev = rev - revKnown;
+    const rows = [...items.values()].sort((a, b) => (b.known ? b.rev - b.cost : -1e12) - (a.known ? a.rev - a.cost : -1e12));
+    const losers = rows.filter(r => r.known && r.rev - r.cost < 0);
+    const noCost = rows.filter(r => !r.known);
+
+    body.querySelector('#pbody').innerHTML = `
+      <div class="tiles">
+        <div class="tile"><small>المبيعات</small><b class="num">${fmt(rev)}</b><small>${invoices} فاتورة${invoices ? ` · معدل ${fmt(Math.round(rev / invoices))}` : ''}</small></div>
+        <div class="tile"><small>الربح من البيع</small><b class="num ${tone(gross)}">${fmt(gross)}</b><small>هامش ${pctFmt(gross, revKnown)}</small></div>
+        <div class="tile"><small>المصاريف</small><b class="num">${fmt(expTotal)}</b><small>مي، غاز، إيجار…</small></div>
+        <div class="tile ${net >= 0 ? 'good' : 'bad'}"><small>الصافي</small><b class="num">${fmt(net)}</b><small>${net >= 0 ? 'رايح للربح ✓' : 'رايح للخسارة ✗'}</small></div>
+      </div>
+      ${unknownRev ? `<p class="alert">⚠️ مبيعات بقيمة <b class="num">${fmt(unknownRev)}</b> أصنافها بدون تكلفة، فما دخلت بحساب الربح. سجّل مشترياتها أو اكتب تكلفتها من "الأصناف والأسعار".</p>` : ''}
+      ${giftList ? `<p class="muted">هدايا: قيمتها ${fmt(giftList)}، كلّفت ${fmt(giftCost)} (محسوبة بالربح).</p>` : ''}
+      ${losers.length ? `<p class="alert" style="border-color:var(--bad)">🔻 أصناف عم تخسر: ${losers.map(r => esc(r.name)).join('، ')}</p>` : ''}
+
+      <h3>حسب القسم</h3>
+      <table class="ptable"><tr><th>القسم</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
+        ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? c}</td><td class="num">${fmt(v.rev)}</td>
+          <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
+
+      <h3>كل صنف</h3>
+      <table class="ptable"><tr><th>الصنف</th><th>بيع</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
+        ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}</td>
+          <td class="num">${qtyFmt(r.qty)}</td><td class="num">${fmt(r.rev)}</td>
+          ${r.known ? `<td class="num ${tone(pr)}">${fmt(pr)}</td><td class="num ${tone(pr)}">${pctFmt(pr, r.rev)}</td>` : '<td colspan="2" class="muted">بدون تكلفة</td>'}</tr>`; }).join('') || '<tr><td colspan="5" class="muted">ما في بيع بهالفترة</td></tr>'}</table>
+      ${noCost.length ? `<p class="muted" style="font-size:.8rem">${noCost.length} صنف بدون تكلفة.</p>` : ''}
+
+      <h3>الموظفين</h3>
+      <table class="ptable"><tr><th>الاسم</th><th>فواتير</th><th>مبيعات</th><th>ربح</th><th>هدايا</th><th>تعديل سعر</th><th>إلغاء</th><th>فرق الدرج</th></tr>
+        ${[...staff.values()].sort((a, b) => b.rev - a.rev).map(u => `<tr><td>${esc(u.name)}</td><td class="num">${u.inv}</td><td class="num">${fmt(u.rev)}</td>
+          <td class="num ${tone(u.profit)}">${fmt(u.profit)}</td><td class="num">${fmt(u.gifts)}</td><td class="num">${u.overrides}</td><td class="num">${u.voids}</td>
+          <td class="num ${tone(u.short)}">${u.shifts ? fmt(u.short) : '—'}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">ما في بيع بهالفترة</td></tr>'}</table>
+      <p class="muted" style="font-size:.8rem">المشتريات ما بتنحسب مصروف لأنها بضاعة بالمخزون؛ تكلفتها بتنحسب لما تنباع. فرق الدرج: موجب = زيادة، سالب = نقص.</p>`;
+  };
+  body.querySelector('#pp').addEventListener('click', e => {
+    const b = e.target.closest('[data-p]'); if (!b) return;
+    period = b.dataset.p; body.querySelectorAll('#pp [data-p]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
+  });
+  draw();
+}
+
 /* ---------- admin (owner) ---------- */
-function openAdmin(tab = 'users') {
+function openAdmin(tab = 'perf') {
   const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
     <div class="seg" id="atabs">
+      <button data-t="perf">📊 الأداء والربح</button><button data-t="stock">📦 المخزون</button>
       <button data-t="users">الحسابات</button><button data-t="products">الأصناف والأسعار</button>
       <button data-t="shop">المحل</button><button data-t="customers">الدين</button><button data-t="cloud">☁️ الحفظ السحابي</button><button data-t="backup">نسخة احتياطية</button>
     </div><div id="abody"></div>`, m => {
@@ -1208,6 +1436,8 @@ function openAdmin(tab = 'users') {
       if (t === 'customers') adminCustomers(body);
       if (t === 'backup') adminBackup(body);
       if (t === 'cloud') adminCloud(body);
+      if (t === 'stock') adminStock(body);
+      if (t === 'perf') adminPerf(body);
     };
     m.querySelector('#atabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (b) show(b.dataset.t); });
     show(tab);
@@ -1271,6 +1501,7 @@ function editProduct(p, after) {
       <label>الاسم</label><input name="name" value="${esc(p?.name)}" required autocomplete="off">
       <label>التصنيف</label><select name="category">${CATEGORIES.filter(c => c.id !== 'all').map(c => `<option value="${c.id}" ${p?.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}</select>
       ${p?.price_presets ? '<p class="muted">سعر متغير: 0.050 / 0.100 / هدية</p>' : `<label>السعر (دينار)</label><input name="price" inputmode="decimal" class="num" value="${p?.price_fils != null ? fmt(p.price_fils) : ''}" required autocomplete="off">`}
+      <label>التكلفة للحبة (دينار، اختياري، بتشوفها إنت بس)</label><input name="cost" inputmode="decimal" class="num" value="${p?.cost_fils != null ? fmt(p.cost_fils) : ''}" placeholder="بتنحسب لحالها من المشتريات" autocomplete="off">
       <label>الباركود (امسحه وهو بهذا الحقل)</label>
       <div class="row"><input name="barcode" data-scan-target class="num" value="${esc(p?.barcode)}" autocomplete="off"><button type="button" id="cam" style="flex:none">📷</button></div>
       <label>الحالة</label><select name="status">
@@ -1288,12 +1519,14 @@ function editProduct(p, after) {
       const say = t => { warn.hidden = false; warn.textContent = t; };
       let price = p?.price_fils ?? null;
       if (!p?.price_presets) { price = parseJOD(form.price.value); if (price === null) return say('السعر مش صحيح'); }
+      let cost = p?.cost_fils ?? null;
+      if (form.cost.value.trim()) { cost = parseJOD(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
       const barcode = form.barcode.value.trim() || null;
       const clash = barcode && S.products.find(x => x.barcode === barcode && x.sku !== p?.sku);
       if (clash) return say(`الباركود مربوط بـ ${clash.name}`);
       const sku = p?.sku ?? nextSku();
       const category = form.category.value;
-      const updated = { ...(p || { units_per_pack: null, parent_sku: null }), sku, name: form.name.value.trim(), category, department: DEPT_OF(category), price_fils: price, barcode, status: form.status.value, updatedAt: nowISO() };
+      const updated = { ...(p || { units_per_pack: null, parent_sku: null }), sku, name: form.name.value.trim(), category, department: DEPT_OF(category), price_fils: price, cost_fils: cost, barcode, status: form.status.value, updatedAt: nowISO() };
       await db.putMany([{ store: 'products', value: updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: p.name, price_fils: p.price_fils, barcode: p.barcode, status: p.status } : null, after: { name: updated.name, price_fils: price, barcode, status: updated.status } })]);
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
@@ -1476,7 +1709,10 @@ function cloudSignInModal(fromSetup) {
   });
 }
 
-function adminCloud(body) {
+function adminCloud(outer) {
+  outer.innerHTML = '<div id="cl-main"></div><div id="cl-staff"></div>';
+  const body = outer.querySelector('#cl-main');
+  if (sync.account() && !sync.account().staff) staffLinkSection(outer.querySelector('#cl-staff'));
   const draw = () => {
     if (!body.isConnected) { off(); return; }
     const acc = sync.account(), st = sync.state;
@@ -1488,7 +1724,7 @@ function adminCloud(body) {
       return;
     }
     body.innerHTML = `<div class="kv">
-        <span>الحساب</span><span dir="ltr">${esc(acc.email)}</span>
+        <span>الحساب</span><span dir="ltr">${acc.staff ? 'جهاز موظف (برابط المالك)' : esc(acc.email)}</span>
         <span>آخر حفظ</span><span>${st.lastSync ? dtm(st.lastSync) : '—'}</span>
         <span>بانتظار الرفع</span><span class="num">${st.pending}</span>
       </div>
@@ -1496,6 +1732,7 @@ function adminCloud(body) {
       <p class="muted">كل بيعة وتعديل بيتخزن على الجهاز فوراً، وبينرفع للسحابة لحاله لما يكون في نت. على جهاز جديد: شاشة "تجهيز أول مرة" ← "عندي حساب سحابي".</p>
       <button class="btn-primary btn-big" id="cl-now" ${st.busy ? 'disabled' : ''}>${st.busy ? 'عم نحفظ…' : 'احفظ هلأ'}</button>
       <button class="btn-ghost btn-big" id="cl-out">فصل هذا الجهاز عن السحابة</button>`;
+    if (!body.parentElement.querySelector('#cl-staff').childElementCount && !acc.staff) staffLinkSection(body.parentElement.querySelector('#cl-staff'));
     body.querySelector('#cl-now').onclick = async () => { const n = await sync.syncNow(); if (n) await onCloudChanges(); };
     body.querySelector('#cl-out').onclick = async () => {
       if (!(await confirmModal('فصل عن السحابة', 'المعلومات بتضل على الجهاز، بس ما رح تنحفظ بالسحابة لحد ما ترجع تربطه.', 'فصل', true))) return;
