@@ -1691,6 +1691,12 @@ function cloudSignInModal(fromSetup) {
           if (!fromSetup) await db.queueEverything(); // first link: send what this device already has
           btn.textContent = 'عم نحمّل…';
           await sync.syncNow();
+          if (sync.state.error && !fromSetup) {
+            // Signed in fine; only the first upload broke. It carries on by itself, so this is not a failure.
+            ok = true; closeModal(back);
+            toast('انربط الحساب ✓ الرفع رح يكمّل لحاله لما يصير النت أقوى');
+            return;
+          }
           if (sync.state.error) throw new Error(sync.state.error);
           await reload();
           ok = true;
@@ -1700,7 +1706,7 @@ function cloudSignInModal(fromSetup) {
             else toast('دخلت، بس ما في معلومات محفوظة بالسحابة لسا', true);
           } else toast('صار الحفظ السحابي شغال');
         } catch (err) {
-          warn.hidden = false; warn.textContent = err.message || 'ما زبط الدخول';
+          warn.hidden = false; warn.textContent = /load failed|failed to fetch/i.test(err.message) ? 'الاتصال انقطع. تأكد من النت وجرّب كمان مرة' : (err.message || 'ما زبط الدخول');
           btn.disabled = false; btn.textContent = 'دخول';
         }
       });

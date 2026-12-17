@@ -9,13 +9,14 @@ export const FIREBASE = { apiKey: 'AIzaSyBcswN-BdgNXrwh9Qr68hFWMt3E-lr6Qqs', pro
 export const configured = () => Boolean(FIREBASE.apiKey && FIREBASE.projectId);
 
 const SESSION_KEY = 'hufhuf-cloud'; // localStorage, so a backup restore does not sign the device out
-const BATCH = 200;
+const BATCH = 100;
 const PAGE = 500;
 
 let session = load();
 let running = null;
 let timer = null;
 let listeners = new Set();
+let retryTimer = null, runHook = null;
 export const state = { busy: false, lastSync: session?.lastSync || null, error: null, pending: 0 };
 
 function load() { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } }
@@ -34,8 +35,20 @@ const AUTH_ERRORS = {
   USER_DISABLED: 'الحساب موقوف',
   TOO_MANY_ATTEMPTS_TRY_LATER: 'محاولات كثير، جرّب بعد شوي',
 };
+// Phones drop connections (weak signal, app sent to the background): Safari reports "Load failed".
+// Try again a couple of times before giving up, and say it in plain words.
+const NET_MSG = 'الاتصال بالإنترنت انقطع. رح نعيد المحاولة لحالنا';
+const isNetErr = e => e instanceof TypeError || /load failed|failed to fetch|network/i.test(e?.message || '');
+async function fetchRetry(url, opts) {
+  for (let i = 0; ; i++) {
+    try { return await fetch(url, opts); } catch (e) {
+      if (!isNetErr(e) || i >= 2) { const err = new Error(NET_MSG); err.net = true; throw err; }
+      await new Promise(r => setTimeout(r, i ? 4000 : 1500));
+    }
+  }
+}
 async function post(url, body, form = false) {
-  const res = await fetch(url, {
+  const res = await fetchRetry(url, {
     method: 'POST',
     headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json' },
     body: form ? new URLSearchParams(body) : JSON.stringify(body),
@@ -125,7 +138,7 @@ const shopPath = () => `${root()}/shops/${shopId()}`;
 const docId = key => encodeURIComponent(String(key)).replace(/\./g, '%2E');
 
 async function fs(path, body) {
-  const res = await fetch(`${base()}${path}`, {
+  const res = await fetchRetry(`${base()}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${await token()}` },
     body: JSON.stringify(body),
@@ -139,7 +152,7 @@ async function fs(path, body) {
 }
 
 async function rest(method, path) {
-  const res = await fetch(`${base()}${path}`, { method, headers: { Authorization: `Bearer ${await token()}` } });
+  const res = await fetchRetry(`${base()}${path}`, { method, headers: { Authorization: `Bearer ${await token()}` } });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) { const err = new Error(json?.error?.message || `HTTP ${res.status}`); err.status = res.status; throw err; }
   return json;
@@ -211,7 +224,8 @@ export function syncNow() {
       save();
       return got;
     } catch (e) {
-      state.error = navigator.onLine ? e.message : 'ما في إنترنت، رح نكمّل لما يرجع';
+      state.error = !navigator.onLine ? 'ما في إنترنت، رح نكمّل لما يرجع' : e.message;
+      if (e.net || !navigator.onLine) { clearTimeout(retryTimer); retryTimer = setTimeout(() => runHook?.(), 20_000); }
       return 0;
     } finally {
       state.busy = false; running = null;
@@ -225,6 +239,7 @@ export function syncNow() {
 // Call once at start. onPulled runs when other devices' changes arrived, so the screen can refresh.
 export function start(onPulled) {
   const run = async () => { const n = await syncNow(); if (n) onPulled?.(n); };
+  runHook = run;
   db.setOnWrite(() => { clearTimeout(timer); timer = setTimeout(run, 2000); });
   addEventListener('online', run);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') run(); });
