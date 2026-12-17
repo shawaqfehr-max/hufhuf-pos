@@ -140,3 +140,5 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 @media (max-width: 440px) {
   .topbar .lbl { display: none; }
 }
+.topbar .cloud { color: #fff; font-size: .85rem; white-space: nowrap; opacity: .9; }
+.topbar .cloud.bad { color: #ffb4a8; }
