@@ -154,3 +154,4 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 .ptable th, .ptable td { padding: 6px 5px; border-bottom: 1px solid var(--line); text-align: start; white-space: nowrap; }
 .ptable th { color: var(--muted); font-weight: 600; }
 .up { color: var(--good); } .down { color: var(--bad); }
+.sdet { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }

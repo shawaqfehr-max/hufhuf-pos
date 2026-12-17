@@ -1274,49 +1274,121 @@ function parseCount(v) {
 }
 
 function adminStock(body) {
-  let filter = 'all', lv = new Map();
-  body.innerHTML = `<p class="muted">اكتب العدد الموجود فعلياً جنب كل صنف واكبس حفظ. أول مرة بتعدّ كل إشي، وبعدها البيع والمشتريات بيحرّكوا المخزون لحالهم، وإنت بتصلّح لما تعدّ.</p>
-    <input id="sq" type="search" placeholder="ابحث" autocomplete="off">
-    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="low">خلص أو قرب يخلص</button><button data-f="new">ما انعدّ لسا</button></div>
+  let filter = 'all', lv = new Map(), pendingCode = null;
+  const counts = new Map();  // sku -> typed count text
+  const edits = new Map();   // sku -> { barcode?, price?, cost? } typed text
+  const open = new Set();    // rows with details shown
+  body.innerHTML = `<p class="muted">صنف صنف: اكتب العدد الموجود، وافتح ▾ لتسجّل الباركود وسعر البيع والتكلفة (التكلفة مش إجبارية). بالآخر اكبس حفظ. بعدها البيع والمشتريات بيحرّكوا المخزون لحالهم.</p>
+    <div class="row"><input id="sq" type="search" placeholder="ابحث" autocomplete="off"><button id="sscan" style="flex:none" aria-label="امسح باركود">📷</button></div>
+    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button></div>
+    <p class="alert" id="spend" hidden></p>
     <div id="slist" class="list"></div>
-    <button class="btn-primary btn-big" id="ssave" style="position:sticky;bottom:0">حفظ العدّ</button>`;
-  const typed = new Map();  // sku -> typed text, kept while filtering
+    <button class="btn-primary btn-big" id="ssave" style="position:sticky;bottom:0">حفظ</button>`;
+  const val = (sku, field, orig) => edits.get(sku)?.[field] ?? orig;
+  const hasBarcode = p => Boolean(String(val(p.sku, 'barcode', p.barcode ?? '')).trim());
+  const hasPrice = p => p.status === 'supply' || String(val(p.sku, 'price', p.price_fils != null ? '1' : '')).trim() !== '';
   const draw = () => {
     const q = body.querySelector('#sq').value.trim().toLowerCase();
     let list = S.products.filter(p => p.status !== 'inactive' && p.status !== 'inactive_planned' && !p.price_presets);
-    if (q) list = list.filter(p => p.name.toLowerCase().includes(q));
-    if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.counted && lv.get(p.sku).qty <= LOW_STOCK);
+    if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || (p.barcode || '') === q);
     if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
+    if (filter === 'info') list = list.filter(p => !hasBarcode(p) || !hasPrice(p));
+    if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.counted && lv.get(p.sku).qty <= LOW_STOCK);
+    const pend = body.querySelector('#spend');
+    pend.hidden = !pendingCode;
+    if (pendingCode) pend.innerHTML = `باركود <b class="num">${esc(pendingCode)}</b> مش مربوط. اكبس "اربطه هون" عند الصنف تبعه. <button class="btn-ghost" id="spx">إلغاء</button>`;
     body.querySelector('#slist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => {
-      const r = lv.get(p.sku);
-      const now = r?.counted ? `<span class="num ${r.qty <= LOW_STOCK ? 'down' : ''}">${qtyFmt(r.qty)}</span>` : '<span class="muted">ما انعدّ</span>';
-      return `<div class="item"><div class="row" style="align-items:center">
-        <div><b>${esc(p.name)}</b>${p.status === 'supply' ? ' <span class="badge">مواد</span>' : ''}<div class="muted" style="font-size:.8rem">بالنظام: ${now}</div></div>
-        <input data-sku="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(typed.get(p.sku) ?? '')}" style="max-width:90px" autocomplete="off"></div></div>`;
+      const r = lv.get(p.sku), isOpen = open.has(p.sku);
+      const now = r?.counted ? `<span class="num ${r.qty <= LOW_STOCK ? 'down' : ''}">${qtyFmt(r.qty)}</span>` : 'ما انعدّ';
+      const tags = [!hasBarcode(p) && 'بدون باركود', !hasPrice(p) && 'بدون سعر', p.status === 'supply' && 'مواد'].filter(Boolean);
+      return `<div class="item" data-row="${p.sku}">
+        <div class="row" style="align-items:center">
+          <button type="button" class="btn-ghost" data-open="${p.sku}" style="flex:1;text-align:start;padding:4px">
+            <b>${esc(p.name)}</b> ${isOpen ? '▴' : '▾'}${tags.map(t => ` <span class="badge">${t}</span>`).join('')}
+            <div class="muted" style="font-size:.8rem">بالنظام: ${now}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
+          ${pendingCode && !hasBarcode(p) ? `<button type="button" class="btn-primary" data-link="${p.sku}" style="flex:none">اربطه هون</button>` : ''}
+          <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku) ?? '')}" style="max-width:80px" autocomplete="off">
+        </div>
+        ${isOpen ? `<div class="sdet">
+          <label>الباركود</label><div class="row"><input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', p.barcode ?? ''))}" autocomplete="off"><button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
+          <div class="row">
+            ${p.status === 'supply' ? '' : `<div><label>سعر البيع</label><input data-f="price" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'price', p.price_fils != null ? fmt(p.price_fils) : ''))}" autocomplete="off"></div>`}
+            <div><label>التكلفة للحبة (اختياري)</label><input data-f="cost" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'cost', p.cost_fils != null ? fmt(p.cost_fils) : ''))}" placeholder="مش ضروري" autocomplete="off"></div>
+          </div></div>` : ''}
+      </div>`;
     }).join('');
   };
+  const setEdit = (sku, field, v) => edits.set(sku, { ...(edits.get(sku) || {}), [field]: v });
+  const list = body.querySelector('#slist');
+  list.addEventListener('input', e => {
+    const c = e.target.closest('[data-count]'); if (c) counts.set(c.dataset.count, c.value);
+    const f = e.target.closest('[data-f][data-sku]'); if (f) setEdit(f.dataset.sku, f.dataset.f, f.value);
+  });
+  list.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.f === 'barcode') e.preventDefault(); });
+  list.addEventListener('click', e => {
+    const o = e.target.closest('[data-open]');
+    if (o) { const s = o.dataset.open; open.has(s) ? open.delete(s) : open.add(s); draw(); return; }
+    const cam = e.target.closest('[data-cam]');
+    if (cam) { openScanner(code => { setEdit(cam.dataset.cam, 'barcode', code); draw(); }); return; }
+    const ln = e.target.closest('[data-link]');
+    if (ln) { setEdit(ln.dataset.link, 'barcode', pendingCode); open.add(ln.dataset.link); pendingCode = null; body.querySelector('#sq').value = ''; draw(); toast('انربط، ما تنسى تكبس حفظ'); }
+  });
+  body.querySelector('#spend').addEventListener('click', e => { if (e.target.id === 'spx') { pendingCode = null; draw(); } });
+  // Scan at the top: jump to the item that has this barcode, or pick the item to link it to.
+  body.querySelector('#sscan').onclick = () => openScanner(code => {
+    const p = S.products.find(x => String(val(x.sku, 'barcode', x.barcode ?? '')).trim() === code);
+    if (p) { body.querySelector('#sq').value = p.name; open.add(p.sku); draw(); body.querySelector(`[data-count="${p.sku}"]`)?.focus(); return; }
+    pendingCode = code; filter = 'info'; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x.dataset.f === 'info')); draw();
+  });
   body.querySelector('#sq').addEventListener('input', draw);
-  body.querySelector('#slist').addEventListener('input', e => { const i = e.target.closest('[data-sku]'); if (i) typed.set(i.dataset.sku, i.value); });
   body.querySelector('#sf').addEventListener('click', e => {
     const b = e.target.closest('[data-f]'); if (!b) return;
     filter = b.dataset.f; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
   });
   body.querySelector('#ssave').onclick = async () => {
     const at = nowISO(), ops = [], bad = [];
-    for (const [sku, text] of typed) {
+    let counted = 0, changed = 0;
+    const taken = new Map(S.products.filter(p => p.barcode).map(p => [p.barcode, p.sku]));
+    for (const [sku, e] of edits) if (e.barcode !== undefined) for (const [code, s] of taken) if (s === sku) taken.delete(code);
+    for (const [sku, e] of edits) {
+      const p = S.products.find(x => x.sku === sku); if (!p) continue;
+      const next = { ...p };
+      if (e.barcode !== undefined) {
+        const code = e.barcode.trim() || null;
+        if (code && taken.has(code) && taken.get(code) !== sku) { bad.push(`${p.name}: الباركود مربوط بـ ${S.products.find(x => x.sku === taken.get(code))?.name}`); continue; }
+        if (code) taken.set(code, sku);
+        next.barcode = code;
+      }
+      if (e.price !== undefined && p.status !== 'supply') {
+        const v = e.price.trim();
+        if (v) { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: سعر البيع`); continue; } next.price_fils = f; }
+      }
+      if (e.cost !== undefined) {
+        const v = e.cost.trim();
+        if (!v) next.cost_fils = null;
+        else { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: التكلفة`); continue; } next.cost_fils = f; }
+      }
+      if (next.barcode !== p.barcode || next.price_fils !== p.price_fils || next.cost_fils !== p.cost_fils) {
+        next.updatedAt = at; ops.push({ store: 'products', value: next }); changed++;
+        ops.push(logEvent('product_edit', { sku, from: 'stock_count', before: { barcode: p.barcode, price_fils: p.price_fils, cost_fils: p.cost_fils ?? null }, after: { barcode: next.barcode, price_fils: next.price_fils, cost_fils: next.cost_fils ?? null } }));
+      }
+    }
+    for (const [sku, text] of counts) {
       const n = parseCount(text);
       if (n === undefined) continue;
       const p = S.products.find(x => x.sku === sku);
-      if (n === null) { bad.push(p?.name ?? sku); continue; }
-      const cur = lv.get(sku)?.qty ?? 0;
-      ops.push({ store: 'stock_moves', value: { id: uuid(), at, sku, qty: n - cur, reason: 'count', counted: n, userId: S.user.id, userName: S.user.name } });
+      if (n === null) { bad.push(`${p?.name ?? sku}: العدد`); continue; }
+      ops.push({ store: 'stock_moves', value: { id: uuid(), at, sku, qty: n - (lv.get(sku)?.qty ?? 0), reason: 'count', counted: n, userId: S.user.id, userName: S.user.name } });
+      counted++;
     }
-    if (bad.length) { toast(`رقم مش صحيح: ${bad.join('، ')}`, true); return; }
-    if (!ops.length) { toast('ما كتبت ولا عدد', true); return; }
-    ops.push(logEvent('stock_count', { items: ops.map(o => ({ sku: o.value.sku, counted: o.value.counted, diff: o.value.qty })) }));
+    if (bad.length) { toast(`صلّح: ${bad.join('، ')}`, true); return; }
+    if (!ops.length) { toast('ما في إشي جديد للحفظ', true); return; }
+    if (counted) ops.push(logEvent('stock_count', { items: ops.filter(o => o.store === 'stock_moves').map(o => ({ sku: o.value.sku, counted: o.value.counted, diff: o.value.qty })) }));
     await db.putMany(ops);
-    typed.clear(); lv = await stockLevels(); draw();
-    toast(`انحفظ عدّ ${ops.length - 1} صنف`);
+    await reload();
+    counts.clear(); edits.clear(); lv = await stockLevels(); draw();
+    if (S.screen === 'pos') renderGrid();
+    toast(`انحفظ: ${counted} عدّ${changed ? `، ${changed} صنف تعدّلت معلوماته` : ''}`);
   };
   stockLevels().then(x => { lv = x; draw(); });
 }
@@ -1330,7 +1402,7 @@ const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
 async function adminPerf(body) {
   let period = 'month';
   body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
-  const [sales, voids, exps, shifts] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts')]);
+  const [sales, voids, exps, shifts, buys] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases')]);
   const voided = new Set(voids.map(v => v.saleId));
   const bySku = new Map(S.products.map(p => [p.sku, p]));
   const since = () => {
@@ -1374,6 +1446,26 @@ async function adminPerf(body) {
       const u = staff.get(sh.userName) || { name: sh.userName, inv: 0, rev: 0, profit: 0, gifts: 0, overrides: 0, voids: 0, short: 0, shifts: 0 };
       u.shifts++; u.short += sh.diffFils || 0; staff.set(sh.userName, u);
     }
+    // Coffee, the honest way: everything bought for the hot bar (beans, milk, sugar, cups...) against
+    // every hot cup sold. Waste, free cups and recipe changes are all inside these two numbers.
+    let cups = 0, hotRev = 0, hotMat = 0, kg = 0;
+    for (const s of sales) if (s.at >= from && !voided.has(s.id)) for (const l of s.lines) if (l.category === 'hot') { cups += l.qty; hotRev += l.qty * l.unitFils; }
+    for (const b of buys) if (b.at >= from && !b.voidedAt) for (const l of b.lines) {
+      const p = bySku.get(l.sku);
+      if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; if (/قهو|(^|\s)بن(\s|$)|coffee/i.test(l.name)) kg += l.qty; }
+    }
+    const coffeeHTML = cups || hotMat ? `<h3>☕ القهوة والساخن (الحساب الحقيقي)</h3>
+      <div class="kv">
+        <span>كاسات انباعت</span><span class="num">${qtyFmt(cups)}</span>
+        <span>مبيعات الساخن</span><span class="num">${fmt(hotRev)}</span>
+        <span>مواد الساخن المشتراة (بن، حليب، سكر، كاسات…)</span><span class="num">${fmt(hotMat)}</span>
+        <span><b>ربح الساخن الفعلي</b></span><span class="num ${tone(hotRev - hotMat)}"><b>${fmt(hotRev - hotMat)}</b></span>
+        ${cups ? `<span>الكاسة: بتنباع بـ / بتكلّف</span><span class="num">${fmt(Math.round(hotRev / cups))} / ${fmt(Math.round(hotMat / cups))}</span>` : ''}
+        ${kg ? `<span>بن/قهوة انشرى</span><span class="num">${qtyFmt(kg)} كيلو</span>
+          <span>كاسات لكل كيلو (فعلياً، مع التوالف والضيافة)</span><span class="num">${qtyFmt(Math.round(cups / kg))}</span>
+          <span>ربح كل كيلو</span><span class="num ${tone(hotRev - hotMat)}">${fmt(Math.round((hotRev - hotMat) / kg))}</span>` : ''}
+      </div>
+      <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>` : '';
     const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
     const gross = revKnown - cogs, net = gross - expTotal;
     const unknownRev = rev - revKnown;
@@ -1397,6 +1489,7 @@ async function adminPerf(body) {
         ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? c}</td><td class="num">${fmt(v.rev)}</td>
           <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
 
+      ${coffeeHTML}
       <h3>كل صنف</h3>
       <table class="ptable"><tr><th>الصنف</th><th>بيع</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
         ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}</td>
