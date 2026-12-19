@@ -139,6 +139,10 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 }
 @media (max-width: 440px) {
   .topbar .lbl { display: none; }
+  .topbar { gap: 3px; padding: 6px 4px; }
+  .topbar .brand { font-size: 1rem !important; }
+  .topbar button { padding: 0 6px; min-height: 38px; font-size: .85rem; }
+  .topbar .ico { width: 18px; height: 18px; }
 }
 .topbar .cloud { color: #fff; font-size: .85rem; white-space: nowrap; opacity: .9; }
 .topbar .cloud.bad { color: #ffb4a8; }

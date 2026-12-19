@@ -424,6 +424,7 @@ function renderTopbar() {
     <span class="spacer"></span>
     ${S.shift ? `<button data-act="sales">الفواتير</button><button data-act="shift">الشفت</button>`
       : '<button data-act="openShift" class="btn-primary">فتح شفت</button>'}
+    ${S.user.role === 'owner' ? `<button data-act="coffee" title="أداء القهوة">☕<span class="lbl">القهوة</span></button>` : ''}
     <button data-act="money" title="مشتريات ومصاريف">💸<span class="lbl">مصاريف</span></button>
     <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
     <button data-act="lock" class="logout" aria-label="تسجيل خروج" title="تسجيل خروج">${ICON_LOGOUT}<span class="lbl">خروج</span></button>`;
@@ -514,6 +515,7 @@ const actions = {
   shift: () => openShift(),
   openShift: () => openShiftModal(),
   money: () => openMoney(),
+  coffee: async () => { if (await requireOwner('أداء القهوة')) openAdmin('perf', 'coffee'); },
   admin: async () => { if (await requireOwner('دخول الإعدادات')) openAdmin(); },
   lock: () => { S.cart = []; renderLogin(); },
   camera: () => openScanner(code => handleScan(code)),
@@ -1399,7 +1401,7 @@ function adminStock(body) {
 const pctFmt = (a, b) => b ? `${Math.round(a * 1000 / b) / 10}%` : '—';
 const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
 
-async function adminPerf(body) {
+async function adminPerf(body, focus) {
   let period = 'month';
   body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
   const [sales, voids, exps, shifts, buys] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases')]);
@@ -1454,7 +1456,7 @@ async function adminPerf(body) {
       const p = bySku.get(l.sku);
       if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; if (/قهو|(^|\s)بن(\s|$)|coffee/i.test(l.name)) kg += l.qty; }
     }
-    const coffeeHTML = cups || hotMat ? `<h3>☕ القهوة والساخن (الحساب الحقيقي)</h3>
+    const coffeeHTML = cups || hotMat ? `<h3 id="coffee">☕ القهوة والساخن (الحساب الحقيقي)</h3>
       <div class="kv">
         <span>كاسات انباعت</span><span class="num">${qtyFmt(cups)}</span>
         <span>مبيعات الساخن</span><span class="num">${fmt(hotRev)}</span>
@@ -1465,7 +1467,8 @@ async function adminPerf(body) {
           <span>كاسات لكل كيلو (فعلياً، مع التوالف والضيافة)</span><span class="num">${qtyFmt(Math.round(cups / kg))}</span>
           <span>ربح كل كيلو</span><span class="num ${tone(hotRev - hotMat)}">${fmt(Math.round((hotRev - hotMat) / kg))}</span>` : ''}
       </div>
-      <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>` : '';
+      <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>`
+      : focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '';
     const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
     const gross = revKnown - cogs, net = gross - expTotal;
     const unknownRev = rev - revKnown;
@@ -1473,7 +1476,7 @@ async function adminPerf(body) {
     const losers = rows.filter(r => r.known && r.rev - r.cost < 0);
     const noCost = rows.filter(r => !r.known);
 
-    body.querySelector('#pbody').innerHTML = `
+    body.querySelector('#pbody').innerHTML = (focus === 'coffee' ? coffeeHTML + '<hr>' : '') + `
       <div class="tiles">
         <div class="tile"><small>المبيعات</small><b class="num">${fmt(rev)}</b><small>${invoices} فاتورة${invoices ? ` · معدل ${fmt(Math.round(rev / invoices))}` : ''}</small></div>
         <div class="tile"><small>الربح من البيع</small><b class="num ${tone(gross)}">${fmt(gross)}</b><small>هامش ${pctFmt(gross, revKnown)}</small></div>
@@ -1489,7 +1492,7 @@ async function adminPerf(body) {
         ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? c}</td><td class="num">${fmt(v.rev)}</td>
           <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
 
-      ${coffeeHTML}
+      ${focus === 'coffee' ? '' : coffeeHTML}
       <h3>كل صنف</h3>
       <table class="ptable"><tr><th>الصنف</th><th>بيع</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
         ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}</td>
@@ -1509,10 +1512,11 @@ async function adminPerf(body) {
     period = b.dataset.p; body.querySelectorAll('#pp [data-p]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
   });
   draw();
+  if (focus === 'coffee') body.querySelector('#coffee')?.scrollIntoView({ block: 'start' });
 }
 
 /* ---------- admin (owner) ---------- */
-function openAdmin(tab = 'perf') {
+function openAdmin(tab = 'perf', focus) {
   const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
     <div class="seg" id="atabs">
       <button data-t="perf">📊 الأداء والربح</button><button data-t="stock">📦 المخزون</button>
@@ -1530,7 +1534,7 @@ function openAdmin(tab = 'perf') {
       if (t === 'backup') adminBackup(body);
       if (t === 'cloud') adminCloud(body);
       if (t === 'stock') adminStock(body);
-      if (t === 'perf') adminPerf(body);
+      if (t === 'perf') adminPerf(body, focus); focus = undefined;
     };
     m.querySelector('#atabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (b) show(b.dataset.t); });
     show(tab);

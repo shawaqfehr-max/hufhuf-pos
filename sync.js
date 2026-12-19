@@ -16,7 +16,7 @@ let session = load();
 let running = null;
 let timer = null;
 let listeners = new Set();
-let retryTimer = null, runHook = null;
+let retryTimer = null, runHook = null, again = false;
 export const state = { busy: false, lastSync: session?.lastSync || null, error: null, pending: 0 };
 
 function load() { try { return JSON.parse(localStorage.getItem(SESSION_KEY)); } catch { return null; } }
@@ -174,7 +174,14 @@ async function push() {
         updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }],
       });
     }
-    if (writes.length) await fs(':commit', { writes });
+    if (writes.length) {
+      // Touch one small "clock" document in the same commit, so other devices can tell
+      // "something changed" with a single read every few seconds instead of asking every store.
+      writes.push({ update: { name: `${shopPath()}/sync/clock`, fields: {} }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] });
+      const res = await fs(':commit', { writes });
+      const mine = res.writeResults?.[writes.length - 1]?.updateTime;
+      if (mine) { session.clock = mine; save(); }
+    }
     await db.outboxDone(chunk);
     state.pending = Math.max(0, queue.length - i - chunk.length);
     emit();
@@ -211,10 +218,20 @@ async function pull() {
   return got;
 }
 
+// One cheap read: has any device changed anything since we last looked?
+async function changed() {
+  try {
+    const doc = await rest('GET', `/shops/${shopId()}/sync/clock`);
+    if (doc.updateTime === session.clock) return false;
+    session.clock = doc.updateTime; save();
+    return true;
+  } catch (e) { return e.status !== 404; }
+}
+
 // One round: send, then receive. Returns how many records came down.
 export function syncNow() {
   if (!session || !configured()) return Promise.resolve(0);
-  if (running) return running;
+  if (running) { again = true; return running; } // something new arrived mid-sync: go once more after
   running = (async () => {
     state.busy = true; state.error = null; emit();
     try {
@@ -229,6 +246,7 @@ export function syncNow() {
       return 0;
     } finally {
       state.busy = false; running = null;
+      if (again) { again = false; setTimeout(() => runHook?.(), 0); }
       state.pending = (await db.outbox()).length;
       emit();
     }
@@ -240,9 +258,17 @@ export function syncNow() {
 export function start(onPulled) {
   const run = async () => { const n = await syncNow(); if (n) onPulled?.(n); };
   runHook = run;
-  db.setOnWrite(() => { clearTimeout(timer); timer = setTimeout(run, 2000); });
+  // Every sale, purchase, expense or edit goes up about half a second after it is saved.
+  db.setOnWrite(() => { clearTimeout(timer); timer = setTimeout(run, 400); });
   addEventListener('online', run);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') run(); });
-  setInterval(run, 60_000);
+  // While the app is open, look every 5 seconds whether another device changed something (1 read),
+  // and download only then. A full check every 5 minutes catches anything else.
+  // Free plan: 50,000 reads a day; this is about 720 reads an hour per open device.
+  setInterval(async () => {
+    if (document.visibilityState !== 'visible' || !navigator.onLine || !session || running) return;
+    if (await changed()) run();
+  }, 5_000);
+  setInterval(run, 300_000);
   run();
 }
