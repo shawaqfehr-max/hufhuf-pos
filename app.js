@@ -1106,7 +1106,7 @@ async function moneyDetail(type, id, after) {
       if (!(await confirmModal('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة', true))) return;
       const voided = { ...r, voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
       const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
-      if (type === 'buy') for (const l of r.lines) ops.push({ store: 'stock_moves', value: { id: uuid(), at: nowISO(), sku: l.sku, qty: -l.qty, kind: 'purchase_void', refId: r.id } });
+      if (type === 'buy' && !r.legacy) for (const l of r.lines) if (l.sku) ops.push({ store: 'stock_moves', value: { id: uuid(), at: nowISO(), sku: l.sku, qty: -l.qty, kind: 'purchase_void', refId: r.id } });
       await db.putMany(ops);
       closeModal(back); after?.(); toast('انلغت');
     });
@@ -1303,6 +1303,19 @@ function drinkCost(p) {
   const cup = cupFils(), sugar = sugarFils();
   return { matFils, cup, sugar, total: matFils == null ? null : matFils + (cup ?? 0) + (sugar ?? 0) };
 }
+// Old days were kept as daily totals per section, without items. Their cost is estimated from the
+// margin of today's items in that section (cost / price of every item with both); unknown until costs are entered.
+function legacyCost(l) {
+  const tob = l.department === 'tobacco';
+  let c = 0, pr = 0;
+  for (const p of S.products) {
+    if (p.status === 'supply' || p.price_fils == null || (DEPT_OF(p.category) === 'tobacco') !== tob) continue;
+    const k = isHotDrink(p) ? drinkCost(p).total : p.cost_fils;
+    if (k != null) { c += k; pr += p.price_fils; }
+  }
+  return pr ? Math.round(l.qty * l.unitFils * c / pr) : null;
+}
+
 // What one sold or gifted line costs and which materials it uses up.
 function lineCost(l) {
   const p = S.products.find(x => x.sku === l.sku);
@@ -1478,17 +1491,17 @@ async function adminPerf(body, focus) {
     for (const s of sales) {
       if (s.at < from || voided.has(s.id)) continue;
       const u = staff.get(s.userName) || { name: s.userName, inv: 0, rev: 0, profit: 0, gifts: 0, overrides: 0, voids: 0, short: 0, shifts: 0 };
-      if (s.kind !== 'gift') { u.inv++; invoices++; }
+      if (s.kind !== 'gift' && !s.legacy) { u.inv++; invoices++; }
       for (const l of s.lines) {
         const p = bySku.get(l.sku);
-        const unitCost = l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? p?.cost_fils ?? null;
+        const unitCost = l.legacy ? legacyCost(l) : (l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? p?.cost_fils ?? null);
         const lineRev = l.qty * l.unitFils;
         const lineCost = unitCost == null ? null : Math.round(l.qty * unitCost);
-        const it = items.get(l.sku) || { name: l.name, cat: l.category, qty: 0, rev: 0, cost: 0, known: true, gifts: 0 };
+        const it = items.get(l.sku ?? l.name) || { name: l.name, cat: l.category, qty: 0, rev: 0, cost: 0, known: true, gifts: 0, est: !!l.legacy };
         it.qty += l.qty; it.rev += lineRev;
         if (lineCost == null) it.known = false; else it.cost += lineCost;
         if (l.gift) { it.gifts += l.qty; giftList += l.qty * l.listFils; if (lineCost != null) giftCost += lineCost; }
-        items.set(l.sku, it);
+        items.set(l.sku ?? l.name, it);
         rev += lineRev; u.rev += lineRev;
         if (lineCost != null) { cogs += lineCost; revKnown += lineRev; u.profit += lineRev - lineCost; }
         if (l.gift) u.gifts += l.qty * l.listFils;
@@ -1509,7 +1522,7 @@ async function adminPerf(body, focus) {
     // every hot cup sold. Waste, free cups and recipe changes are all inside these two numbers.
     let cups = 0, hotRev = 0, hotMat = 0;
     for (const s of sales) if (s.at >= from && !voided.has(s.id)) for (const l of s.lines) if (l.category === 'hot') { cups += l.qty; hotRev += l.qty * l.unitFils; }
-    for (const b of buys) if (b.at >= from && !b.voidedAt) for (const l of b.lines) {
+    for (const b of buys) if (b.at >= from && !b.voidedAt && !b.legacy) for (const l of b.lines) {
       const p = bySku.get(l.sku);
       if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; }
     }
@@ -1545,13 +1558,13 @@ async function adminPerf(body, focus) {
 
       <h3>حسب القسم</h3>
       <table class="ptable"><tr><th>القسم</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
-        ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? c}</td><td class="num">${fmt(v.rev)}</td>
+        ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? (c === 'legacy_goods' ? 'بضاعة وقهوة (قبل السستم)' : c)}</td><td class="num">${fmt(v.rev)}</td>
           <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
 
       ${focus === 'coffee' ? '' : coffeeHTML}
       <h3>كل صنف</h3>
       <table class="ptable"><tr><th>الصنف</th><th>بيع</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
-        ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}</td>
+        ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}${r.est ? ' <span class="muted">(الربح تقديري)</span>' : ''}</td>
           <td class="num">${qtyFmt(r.qty)}</td><td class="num">${fmt(r.rev)}</td>
           ${r.known ? `<td class="num ${tone(pr)}">${fmt(pr)}</td><td class="num ${tone(pr)}">${pctFmt(pr, r.rev)}</td>` : '<td colspan="2" class="muted">بدون تكلفة</td>'}</tr>`; }).join('') || '<tr><td colspan="5" class="muted">ما في بيع بهالفترة</td></tr>'}</table>
       ${noCost.length ? `<p class="muted" style="font-size:.8rem">${noCost.length} صنف بدون تكلفة.</p>` : ''}
@@ -1602,13 +1615,17 @@ function coffeeKiloHTML(sales, voided, buys, moves, bySku) {
   if (cp) mats.set(cp.sku, { p: cp, drinks: new Set(drinks.map(d => d.sku)), per: 1, kind: 'cup' });
   const rows = [];
   for (const m of mats.values()) {
-    let first = null, last = null, counted = 0, bought = 0, cupsN = 0, rev = 0;
-    for (const b of buys) if (!b.voidedAt) for (const l of b.lines) if (l.sku === m.p.sku && (!first || b.at < first)) first = b.at;
-    for (const mv of moves) if (mv.sku === m.p.sku && mv.reason === 'count' && (!last || mv.at > last)) { last = mv.at; counted = mv.counted ?? 0; }
-    if (!first || !last || last <= first) { rows.push({ m, none: true }); continue; }
-    for (const b of buys) if (!b.voidedAt && b.at <= last) for (const l of b.lines) if (l.sku === m.p.sku) bought += l.qty;
-    for (const s of sales) if (s.at >= first && s.at <= last && !voided.has(s.id)) for (const l of s.lines) if (m.drinks.has(l.sku)) { cupsN += l.qty; rev += l.qty * l.unitFils; }
-    const used = bought - counted;
+    const counts = moves.filter(mv => mv.sku === m.p.sku && mv.reason === 'count').sort((a, b) => a.at.localeCompare(b.at));
+    const end = counts[counts.length - 1];
+    const firstBuy = buys.filter(b => !b.voidedAt && !b.legacy && b.lines.some(l => l.sku === m.p.sku)).map(b => b.at).sort()[0];
+    const prev = counts.length > 1 ? counts[counts.length - 2] : null;
+    // start: the count before the last one (opening stock), else the first purchase made in the system
+    const start = prev ? prev.at : firstBuy, opening = prev ? (prev.counted ?? 0) : 0;
+    if (!end || !start || end.at <= start) { rows.push({ m, none: true }); continue; }
+    let bought = 0, cupsN = 0, rev = 0;
+    for (const b of buys) if (!b.voidedAt && !b.legacy && (prev ? b.at > start : b.at >= start) && b.at <= end.at) for (const l of b.lines) if (l.sku === m.p.sku) bought += l.qty;
+    for (const s of sales) if (s.at >= start && s.at <= end.at && !voided.has(s.id)) for (const l of s.lines) if (m.drinks.has(l.sku)) { cupsN += l.qty; rev += l.qty * l.unitFils; }
+    const used = opening + bought - (end.counted ?? 0), last = end.at;
     rows.push(used > 0 && cupsN ? { m, used, cupsN, rev, real: cupsN / used, last } : { m, none: true });
   }
   const unit = m => (isKiloItem(m.p) ? 'كيلو' : 'وحدة');
@@ -1974,11 +1991,46 @@ function adminCloud(outer) {
   draw();
 }
 
+// One-time import of the days before the system: daily sales totals, purchase invoices and expenses.
+// Fixed ids, so importing twice changes nothing. No stock moves and no shift, so stock and drawer stay as counted.
+async function importLegacy(text) {
+  let d; try { d = JSON.parse(text); } catch { d = null; }
+  if (d?.type !== 'hufhuf-legacy' || !Array.isArray(d.sales)) { toast('هاد مش ملف أرقام الأيام الأولى', true); return; }
+  const sum = (a, k) => a.reduce((t, r) => t + (r[k] || 0), 0);
+  const ok = await confirmModal('أرقام الأيام الأولى', `من ${d.from} لـ ${d.to}:<br>مبيعات ${fmt(sum(d.sales, 'totalFils'))} (${d.sales.length} يوم/قسم)<br>مشتريات ${fmt(sum(d.purchases, 'totalFils'))} (${d.purchases.length} فاتورة)<br>مصاريف ${fmt(sum(d.expenses, 'amountFils'))}<br><br>بتدخل على الأداء والربح بس، المخزون والدرج ما بيتغيروا.`, 'دخّلهم');
+  if (!ok) return;
+  const ops = [];
+  let bean = newest(supplies().filter(isBean));
+  if (!bean && d.purchases.some(b => b.lines.some(l => l.sku === '@bean'))) {
+    bean = { sku: nextSku(), name: 'بن العميد', category: 'hot', department: 'goods', price_fils: null, barcode: null, status: 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() };
+    S.products.push(bean);
+  }
+  if (bean) {
+    const last = d.purchases.filter(b => b.lines.some(l => l.sku === '@bean')).sort((a, b) => b.at.localeCompare(a.at))[0];
+    const line = last?.lines.find(l => l.sku === '@bean');
+    if (line && !(bean.last_bought_at > last.at)) { bean.cost_fils = Math.round(line.totalFils / line.qty); bean.last_bought_at = last.at; }
+    bean.updatedAt = nowISO();
+    ops.push({ store: 'products', value: bean });
+  }
+  for (const r of d.sales) ops.push({ store: 'sales', value: r });
+  for (const r of d.purchases) ops.push({ store: 'purchases', value: { ...r, lines: r.lines.map(l => (l.sku === '@bean' ? { ...l, sku: bean.sku, name: bean.name } : l)) } });
+  for (const r of d.expenses) ops.push({ store: 'expenses', value: r });
+  ops.push(logEvent('legacy_import', { from: d.from, to: d.to, sales: d.sales.length, purchases: d.purchases.length, expenses: d.expenses.length }));
+  await db.putMany(ops);
+  await reload();
+  toast('دخلت أرقام الأيام الأولى ✓ شوفها بـ 📊 الأداء ← الكل');
+}
+
 function adminBackup(body) {
   body.innerHTML = `<p>البيانات محفوظة على هذا الجهاز. لحد ما نربط السحابة، نزّل نسخة احتياطية كل يوم وخزّنها برا الجهاز.</p>
     <button class="btn-primary btn-big" id="bj">نسخة كاملة (JSON)</button>
     <button class="btn-big" id="bc" style="margin-top:8px">المبيعات (CSV للإكسل)</button>
-    <button class="btn-big" id="br" style="margin-top:8px">استرجاع من نسخة (بيمسح الموجود)</button>`;
+    <button class="btn-big" id="br" style="margin-top:8px">استرجاع من نسخة (بيمسح الموجود)</button>
+    <h3>📥 أرقام الأيام الأولى (قبل السستم)</h3>
+    <p class="muted" style="font-size:.85rem">ملف hufhuf-old-days.json: مبيعات كل يوم، فواتير الشراء، والمصاريف من أول يوم دوام. بيدخلوا على مؤشرات الأداء بدون ما يغيّروا المخزون أو الدرج. إذا دخّلته مرتين ما بيتكرر.</p>
+    <button class="btn-big" id="bl">📥 دخّل أرقام الأيام الأولى</button><input type="file" id="blf" accept=".json,application/json" hidden>`;
+  body.querySelector('#bl').onclick = () => body.querySelector('#blf').click();
+  body.querySelector('#blf').onchange = async e => { const file = e.target.files[0]; e.target.value = ''; if (file) importLegacy(await file.text()); };
   body.querySelector('#br').onclick = () => restoreFlow(true);
   const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
   body.querySelector('#bj').onclick = async () => download(`hufhuf-backup-${stamp()}.json`, JSON.stringify(await db.dumpAll(), null, 1), 'application/json');
