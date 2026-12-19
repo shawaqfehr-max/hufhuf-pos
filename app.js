@@ -792,7 +792,7 @@ function openPayment() {
 }
 
 async function saveSale({ kind, method, payments, tendered, change, customerId, approvedBy, note }) {
-  const lines = S.cart.map(l => ({ sku: l.sku, name: l.name, category: l.category, department: l.department, qty: l.qty, unitFils: kind === 'gift' ? 0 : l.unitFils, listFils: l.listFils, note: l.note, gift: kind === 'gift' || l.gift, overriddenBy: l.overriddenBy, costFils: S.products.find(p => p.sku === l.sku)?.cost_fils ?? null }));
+  const lines = S.cart.map(l => ({ sku: l.sku, name: l.name, category: l.category, department: l.department, qty: l.qty, unitFils: kind === 'gift' ? 0 : l.unitFils, listFils: l.listFils, note: l.note, gift: kind === 'gift' || l.gift, overriddenBy: l.overriddenBy, ...lineCost(l) }));
   const dept = { tobacco: 0, goods: 0 };
   for (const l of lines) dept[l.department] += l.qty * l.unitFils;
   const total = dept.tobacco + dept.goods;
@@ -805,7 +805,10 @@ async function saveSale({ kind, method, payments, tendered, change, customerId, 
     customerId, customerName: customer?.name ?? null, approvedBy, note,
   };
   const writes = [{ store: 'sales', value: sale }];
-  for (const l of lines) writes.push({ store: 'stock_moves', value: { id: uuid(), at: sale.at, sku: l.sku, qty: -l.qty, reason: l.gift ? 'gift' : 'sale', refId: sale.id } });
+  for (const l of lines) {
+    writes.push({ store: 'stock_moves', value: { id: uuid(), at: sale.at, sku: l.sku, qty: -l.qty, reason: l.gift ? 'gift' : 'sale', refId: sale.id } });
+    for (const u of l.uses || []) writes.push({ store: 'stock_moves', value: { id: uuid(), at: sale.at, sku: u.sku, qty: -u.qty, reason: 'use', refId: sale.id } });
+  }
   if (kind === 'gift') writes.push(logEvent('gift', { saleId: sale.id, value: lines.reduce((t, l) => t + l.qty * l.listFils, 0), note }));
   if (lines.some(l => l.overriddenBy)) writes.push(logEvent('price_override', { saleId: sale.id, lines: lines.filter(l => l.overriddenBy).map(l => ({ sku: l.sku, listFils: l.listFils, unitFils: l.unitFils, by: l.overriddenBy.name })) }));
   if (customerId) writes.push(logEvent('credit_sale', { saleId: sale.id, customerId, totalFils: total, approvedBy: approvedBy?.name }));
@@ -881,7 +884,10 @@ async function openSales() {
       if (!reason) return;
       const v = { id: uuid(), saleId: sale.id, shiftId: sale.shiftId, at: nowISO(), userId: S.user.id, userName: S.user.name, reason };
       const writes = [{ store: 'voids', value: v }, logEvent('void', { saleId: sale.id, no: sale.no, totalFils: sale.totalFils, reason })];
-      for (const l of sale.lines) writes.push({ store: 'stock_moves', value: { id: uuid(), at: v.at, sku: l.sku, qty: l.qty, reason: 'void', refId: v.id } });
+      for (const l of sale.lines) {
+        writes.push({ store: 'stock_moves', value: { id: uuid(), at: v.at, sku: l.sku, qty: l.qty, reason: 'void', refId: v.id } });
+        for (const u of l.uses || []) writes.push({ store: 'stock_moves', value: { id: uuid(), at: v.at, sku: u.sku, qty: u.qty, reason: 'void', refId: v.id } });
+      }
       await db.putMany(writes);
       const cashBack = sale.payments.filter(p => p.method === 'cash').reduce((t, p) => t + p.fils, 0);
       toast(cashBack ? `انلغت. رجّع للزبون ${fmt(cashBack)} كاش` : 'انلغت الفاتورة');
@@ -1211,7 +1217,7 @@ function purchaseLine(p, barcode = null) {
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off">`
         : `<p class="muted">${p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}</p>`}
-        <div class="row"><div><label>الكمية</label><input name="qty" inputmode="decimal" class="num" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
+        <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الكمية (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
           <div><label>دفعت كله (دينار)</label><input name="total" inputmode="decimal" class="num" autocomplete="off"></div></div>
         <p class="muted" id="unit" style="font-size:.85rem"></p>
         <p class="warn" hidden></p>
@@ -1225,9 +1231,12 @@ function purchaseLine(p, barcode = null) {
       f.barcode?.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
       const showUnit = () => {
         const q = parseQty(f.qty.value), t = parseJOD(f.total.value);
-        m.querySelector('#unit').textContent = q && t ? `يعني الحبة بـ ${fmt(Math.round(t / q))}` : '';
+        const kilo = isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.name.value) || SUGAR_RE.test(f.name.value)) && !CUP_RE.test(f.name.value));
+        m.querySelector('#qlbl').textContent = kilo ? 'الكمية (كيلو)' : 'الكمية';
+        m.querySelector('#unit').textContent = q && t ? `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}` : '';
       };
-      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit);
+      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.name?.addEventListener('input', showUnit);
+      m.querySelector('#ltype')?.addEventListener('click', showUnit);
       f.addEventListener('submit', e => {
         e.preventDefault();
         const warn = f.querySelector('.warn'); const say = t => { warn.hidden = false; warn.textContent = t; };
@@ -1257,6 +1266,54 @@ function purchaseLine(p, barcode = null) {
 /* ---------- stock (owner only): first count by hand, then sales and purchases move it ----------
    Stock of an item = the sum of its stock_moves (counts, purchases, sales, cancels). An item counts as
    "counted" once the owner has entered a number for it at least once. */
+/* ---------- hot drinks: what each cup really costs ----------
+   Every hot drink uses its own material (coffee, Nescafe, hot chocolate, herbs...) bought by the kilo or pack,
+   plus sugar and one paper cup. Cost per cup = material price / cups per unit + sugar share + paper cup.
+   "Cups per unit" starts as an estimate (coffee: 50 a kilo) and is checked against reality every time
+   the material is counted: cups sold up to that count / units actually used. */
+const COFFEE_RE = /قهو|(^|\s)بن(\s|$)|coffee/i;
+const CUP_RE = /كاس|cup/i;
+const SUGAR_RE = /سكر|sugar/i;
+const supplies = () => S.products.filter(p => p.status === 'supply');
+const newest = list => list.sort((a, b) => (b.last_bought_at || '').localeCompare(a.last_bought_at || ''))[0] || null;
+const cupItem = () => newest(supplies().filter(p => CUP_RE.test(p.name)));
+const sugarItem = () => newest(supplies().filter(p => SUGAR_RE.test(p.name) && !CUP_RE.test(p.name)));
+const isBean = p => p?.status === 'supply' && COFFEE_RE.test(p.name) && !CUP_RE.test(p.name) && !SUGAR_RE.test(p.name);
+const isKiloItem = p => isBean(p) || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
+const isHotDrink = p => p && p.status !== 'supply' && p.category === 'hot';
+const HOT = () => SHOP.hot || {};
+function defaultMat(p) {
+  if (/قهوة/.test(p.name)) return newest(supplies().filter(isBean));
+  const words = p.name.split(/\s+/).filter(w => w.length >= 3);
+  return newest(supplies().filter(x => !CUP_RE.test(x.name) && !SUGAR_RE.test(x.name) && !isBean(x) && words.some(w => x.name.includes(w))));
+}
+function recipeOf(p) {
+  const r = HOT().recipes?.[p.sku] || {};
+  const mat = r.mat !== undefined ? (S.products.find(x => x.sku === r.mat) ?? null) : defaultMat(p);
+  const per = r.per ?? (/قهوة/.test(p.name) ? (SHOP.coffee?.cupsPerKg || 50) : null);
+  return { mat, per };
+}
+const cupFils = () => HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
+const sugarPer = () => HOT().sugarPer ?? null;
+function sugarFils() { const s = sugarItem(); return s?.cost_fils != null && sugarPer() ? Math.round(s.cost_fils / sugarPer()) : null; }
+// {matFils, cup, sugar, total}; total is null while the drink's own material cost is unknown.
+function drinkCost(p) {
+  const { mat, per } = recipeOf(p);
+  const matFils = mat?.cost_fils != null && per ? Math.round(mat.cost_fils / per) : null;
+  const cup = cupFils(), sugar = sugarFils();
+  return { matFils, cup, sugar, total: matFils == null ? null : matFils + (cup ?? 0) + (sugar ?? 0) };
+}
+// What one sold or gifted line costs and which materials it uses up.
+function lineCost(l) {
+  const p = S.products.find(x => x.sku === l.sku);
+  if (!isHotDrink(p)) return { costFils: p?.cost_fils ?? null };
+  const { mat, per } = recipeOf(p), uses = [];
+  if (mat && per) uses.push({ sku: mat.sku, qty: +(l.qty / per).toFixed(4) });
+  const sg = sugarItem(); if (sg && sugarPer()) uses.push({ sku: sg.sku, qty: +(l.qty / sugarPer()).toFixed(4) });
+  const cp = cupItem(); if (cp) uses.push({ sku: cp.sku, qty: l.qty });
+  return { costFils: drinkCost(p).total ?? p.cost_fils ?? null, uses };
+}
+
 async function stockLevels() {
   const lv = new Map();
   for (const m of await db.all('stock_moves')) {
@@ -1404,7 +1461,7 @@ const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
 async function adminPerf(body, focus) {
   let period = 'month';
   body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
-  const [sales, voids, exps, shifts, buys] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases')]);
+  const [sales, voids, exps, shifts, buys, moves] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases'), db.all('stock_moves')]);
   const voided = new Set(voids.map(v => v.saleId));
   const bySku = new Map(S.products.map(p => [p.sku, p]));
   const since = () => {
@@ -1424,7 +1481,7 @@ async function adminPerf(body, focus) {
       if (s.kind !== 'gift') { u.inv++; invoices++; }
       for (const l of s.lines) {
         const p = bySku.get(l.sku);
-        const unitCost = l.costFils ?? p?.cost_fils ?? null;
+        const unitCost = l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? p?.cost_fils ?? null;
         const lineRev = l.qty * l.unitFils;
         const lineCost = unitCost == null ? null : Math.round(l.qty * unitCost);
         const it = items.get(l.sku) || { name: l.name, cat: l.category, qty: 0, rev: 0, cost: 0, known: true, gifts: 0 };
@@ -1450,25 +1507,24 @@ async function adminPerf(body, focus) {
     }
     // Coffee, the honest way: everything bought for the hot bar (beans, milk, sugar, cups...) against
     // every hot cup sold. Waste, free cups and recipe changes are all inside these two numbers.
-    let cups = 0, hotRev = 0, hotMat = 0, kg = 0;
+    let cups = 0, hotRev = 0, hotMat = 0;
     for (const s of sales) if (s.at >= from && !voided.has(s.id)) for (const l of s.lines) if (l.category === 'hot') { cups += l.qty; hotRev += l.qty * l.unitFils; }
     for (const b of buys) if (b.at >= from && !b.voidedAt) for (const l of b.lines) {
       const p = bySku.get(l.sku);
-      if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; if (/قهو|(^|\s)بن(\s|$)|coffee/i.test(l.name)) kg += l.qty; }
+      if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; }
     }
-    const coffeeHTML = cups || hotMat ? `<h3 id="coffee">☕ القهوة والساخن (الحساب الحقيقي)</h3>
+    const kiloHTML = coffeeKiloHTML(sales, voided, buys, moves, bySku);
+    const coffeeHTML = kiloHTML + (cups || hotMat ? `<h3>☕ كل الساخن (البيع مقابل كل المواد المشتراة)</h3>
       <div class="kv">
         <span>كاسات انباعت</span><span class="num">${qtyFmt(cups)}</span>
         <span>مبيعات الساخن</span><span class="num">${fmt(hotRev)}</span>
         <span>مواد الساخن المشتراة (بن، حليب، سكر، كاسات…)</span><span class="num">${fmt(hotMat)}</span>
         <span><b>ربح الساخن الفعلي</b></span><span class="num ${tone(hotRev - hotMat)}"><b>${fmt(hotRev - hotMat)}</b></span>
         ${cups ? `<span>الكاسة: بتنباع بـ / بتكلّف</span><span class="num">${fmt(Math.round(hotRev / cups))} / ${fmt(Math.round(hotMat / cups))}</span>` : ''}
-        ${kg ? `<span>بن/قهوة انشرى</span><span class="num">${qtyFmt(kg)} كيلو</span>
-          <span>كاسات لكل كيلو (فعلياً، مع التوالف والضيافة)</span><span class="num">${qtyFmt(Math.round(cups / kg))}</span>
-          <span>ربح كل كيلو</span><span class="num ${tone(hotRev - hotMat)}">${fmt(Math.round((hotRev - hotMat) / kg))}</span>` : ''}
+
       </div>
-      <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>`
-      : focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '';
+      <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>` : '')
+      || (focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '');
     const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
     const gross = revKnown - cogs, net = gross - expTotal;
     const unknownRev = rev - revKnown;
@@ -1513,6 +1569,61 @@ async function adminPerf(body, focus) {
   });
   draw();
   if (focus === 'coffee') body.querySelector('#coffee')?.scrollIntoView({ block: 'start' });
+  body.addEventListener('click', async e => {
+    const b = e.target.closest('[data-adopt]'); if (!b) return;
+    const [kind, sku, val] = b.dataset.adopt.split(':'); const n = +val;
+    const hot = { ...HOT(), recipes: { ...(HOT().recipes || {}) } };
+    if (kind === 'sugar') hot.sugarPer = n;
+    else for (const p of S.products.filter(isHotDrink)) if (recipeOf(p).mat?.sku === sku) hot.recipes[p.sku] = { ...(hot.recipes[p.sku] || {}), mat: sku, per: n };
+    const next = { ...SHOP, hot };
+    await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }, logEvent('shop_settings', { before: SHOP, after: next, from: 'hot_assessment' })]);
+    SHOP = next; toast(`اعتمدنا ${n}. التكاليف اتعدّلت`); draw();
+  });
+}
+
+// Hot drinks: cost of each cup now, then the real check for each material up to its latest count.
+function coffeeKiloHTML(sales, voided, buys, moves, bySku) {
+  const drinks = S.products.filter(p => isHotDrink(p) && p.status !== 'inactive' && p.status !== 'inactive_planned');
+  if (!drinks.length) return '';
+  const sold = new Map();
+  for (const s of sales) if (!voided.has(s.id)) for (const l of s.lines) if (isHotDrink(bySku.get(l.sku))) sold.set(l.sku, (sold.get(l.sku) || 0) + l.qty);
+  let h = `<h3 id="coffee">☕ الساخن: شو بتكلّف الكاسة</h3>
+    <p class="muted" style="font-size:.8rem">المادة نفسها + السكر (${sugarFils() != null ? fmt(sugarFils()) : 'مش محسوب'}) + الكاسة الكرتون (${cupFils() != null ? fmt(cupFils()) : 'مش محسوبة'}). بتعدّلها من ⚙️ ← المحل.</p>
+    <table class="ptable"><tr><th>المشروب</th><th>المادة</th><th>تكلفة الكاسة</th><th>بيع</th><th>ربح الكاسة</th></tr>
+    ${drinks.map(p => { const { mat, per } = recipeOf(p), c = drinkCost(p);
+      return `<tr><td>${esc(p.name)}</td><td>${mat ? `${esc(mat.name)}${per ? ` <span class="muted">(${per}/${isKiloItem(mat) ? 'كيلو' : 'وحدة'})</span>` : ' <span class="muted">(كم كاسة؟)</span>'}` : '<span class="muted">مش مربوطة</span>'}</td>
+        <td class="num">${c.total != null ? fmt(c.total) : '—'}</td><td class="num">${fmt(p.price_fils)}</td>
+        <td class="num ${c.total != null ? tone(p.price_fils - c.total) : ''}">${c.total != null ? `${fmt(p.price_fils - c.total)} (${pctFmt(p.price_fils - c.total, p.price_fils)})` : '—'}</td></tr>`; }).join('')}</table>`;
+  // materials to check: each drink's own material, the sugar and the paper cups
+  const mats = new Map();
+  for (const p of drinks) { const { mat, per } = recipeOf(p); if (mat) { const m = mats.get(mat.sku) || { p: mat, drinks: new Set(), per, kind: 'mat' }; m.drinks.add(p.sku); mats.set(mat.sku, m); } }
+  const sg = sugarItem(), cp = cupItem();
+  if (sg) mats.set(sg.sku, { p: sg, drinks: new Set(drinks.map(d => d.sku)), per: sugarPer(), kind: 'sugar' });
+  if (cp) mats.set(cp.sku, { p: cp, drinks: new Set(drinks.map(d => d.sku)), per: 1, kind: 'cup' });
+  const rows = [];
+  for (const m of mats.values()) {
+    let first = null, last = null, counted = 0, bought = 0, cupsN = 0, rev = 0;
+    for (const b of buys) if (!b.voidedAt) for (const l of b.lines) if (l.sku === m.p.sku && (!first || b.at < first)) first = b.at;
+    for (const mv of moves) if (mv.sku === m.p.sku && mv.reason === 'count' && (!last || mv.at > last)) { last = mv.at; counted = mv.counted ?? 0; }
+    if (!first || !last || last <= first) { rows.push({ m, none: true }); continue; }
+    for (const b of buys) if (!b.voidedAt && b.at <= last) for (const l of b.lines) if (l.sku === m.p.sku) bought += l.qty;
+    for (const s of sales) if (s.at >= first && s.at <= last && !voided.has(s.id)) for (const l of s.lines) if (m.drinks.has(l.sku)) { cupsN += l.qty; rev += l.qty * l.unitFils; }
+    const used = bought - counted;
+    rows.push(used > 0 && cupsN ? { m, used, cupsN, rev, real: cupsN / used, last } : { m, none: true });
+  }
+  const unit = m => (isKiloItem(m.p) ? 'كيلو' : 'وحدة');
+  h += `<h3>📏 التقييم الفعلي (من الجرد)</h3><table class="ptable"><tr><th>المادة</th><th>انصرف</th><th>كاسات</th><th>فعلياً</th><th>المعتمد</th><th>ربح ال${'وحدة'}</th></tr>
+    ${rows.map(r => { const m = r.m;
+      if (r.none) return `<tr><td>${esc(m.p.name)}</td><td colspan="5" class="muted">بدها جرد بعد الشراء</td></tr>`;
+      const real = m.kind === 'cup' ? +(r.real).toFixed(2) : Math.round(r.real);
+      const price = m.p.cost_fils ?? 0;
+      const profit = m.kind === 'mat' ? Math.round(r.rev / r.used - price - r.real * ((cupFils() ?? 0) + (sugarFils() ?? 0))) : null;
+      const off = m.kind === 'cup' ? (r.used > r.cupsN ? `${Math.round((r.used - r.cupsN) * 100 / r.used)}% توالف` : '') : (m.per && Math.abs(real - m.per) >= Math.max(2, m.per * 0.05) ? `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${real}">اعتمد ${real}</button>` : (m.per ? '👌' : `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${real}">اعتمد ${real}</button>`));
+      return `<tr><td>${esc(m.p.name)}</td><td class="num">${qtyFmt(+r.used.toFixed(2))} ${unit(m)}</td><td class="num">${qtyFmt(r.cupsN)}</td>
+        <td class="num"><b>${real}</b>/${m.kind === 'cup' ? 'كاسة' : unit(m)}</td><td class="num">${m.per ?? '—'} ${off}</td>
+        <td class="num ${profit != null ? tone(profit) : ''}">${profit != null ? fmt(profit) : '—'}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">سجّل شراء المواد من 💸</td></tr>'}</table>
+    <p class="muted" style="font-size:.8rem">لما يخلص كيس أو علبة (أو أي وقت)، اعمل جرد للمادة من 📦 المخزون واكتب كم باقي (0 إذا خلصت). الأرقام بتصير أدق مع كل جرد.</p>`;
+  return h;
 }
 
 /* ---------- admin (owner) ---------- */
@@ -1547,11 +1658,28 @@ function adminShop(body) {
     <label>اسم المحل (بيطلع فوق وعلى الوصل)</label><input name="sname" value="${esc(SHOP.name)}" required autocomplete="off">
     <label>رقم أو اسم كليك (بيطلع للكاشير وقت الدفع بكليك)</label><input name="cliq" value="${esc(SHOP.cliq)}" autocomplete="off">
     <label>آخر سطر بالوصل</label><input name="footer" value="${esc(SHOP.footer)}" autocomplete="off">
+    <h3>☕ تكاليف الساخن</h3>
+    <div class="row"><div><label>الكاسة الكرتون (دينار)</label><input name="cup" inputmode="decimal" class="num" value="${HOT().cupFils ?? SHOP.coffee?.cupFils ?? '' ? fmt(HOT().cupFils ?? SHOP.coffee?.cupFils) : ''}" placeholder="${cupItem()?.cost_fils != null ? fmt(cupItem().cost_fils) : 'مثلاً 0.030'}" autocomplete="off"></div>
+      <div><label>كيلو السكر بيكفي كم كاسة</label><input name="sugar" inputmode="numeric" class="num" value="${sugarPer() ?? ''}" placeholder="مثلاً 100" autocomplete="off"></div></div>
+    <p class="muted" style="font-size:.8rem">كل مشروب: المادة تبعته (من مواد القهوة المشتراة) وكم كاسة بتعمل الوحدة (الكيلو أو العلبة). فاضي = لسا مش معروف.</p>
+    <table class="ptable"><tr><th>المشروب</th><th>المادة</th><th>كاسة/وحدة</th></tr>
+    ${S.products.filter(p => isHotDrink(p) && p.status !== 'inactive').map(p => { const { mat, per } = recipeOf(p);
+      return `<tr><td>${esc(p.name)}</td><td><select name="mat-${p.sku}"><option value="">—</option>${supplies().filter(x => !CUP_RE.test(x.name) && !SUGAR_RE.test(x.name)).map(x => `<option value="${x.sku}" ${mat?.sku === x.sku ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
+        <td><input name="per-${p.sku}" inputmode="numeric" class="num" value="${per ?? ''}" style="max-width:70px" autocomplete="off"></td></tr>`; }).join('')}</table>
     <button class="btn-primary btn-big" style="margin-top:12px">حفظ</button></form>`;
   body.querySelector('#shop').addEventListener('submit', async e => {
     e.preventDefault();
     const f = e.target;
-    const next = { name: f.sname.value.trim() || 'هُفهف', cliq: f.cliq.value.trim(), footer: f.footer.value.trim() };
+    const num = v => { const t = String(v ?? '').trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)); return t === '' ? null : (Number.isFinite(+t) && +t > 0 ? Math.round(+t) : NaN); };
+    const cupV = f.cup.value.trim(), cup = cupV ? parseJOD(cupV) : null;
+    if (cupV && cup === null) { toast('الكاسة الكرتون: اكتبها بالدينار، مثلاً 0.030', true); return; }
+    const sugar = num(f.sugar.value); if (Number.isNaN(sugar)) { toast('كيلو السكر: اكتب عدد كاسات، مثلاً 100', true); return; }
+    const recipes = {};
+    for (const p of S.products.filter(x => isHotDrink(x) && x.status !== 'inactive')) {
+      const per = num(f[`per-${p.sku}`]?.value); if (Number.isNaN(per)) { toast(`${p.name}: عدد الكاسات لازم يكون رقم`, true); return; }
+      recipes[p.sku] = { mat: f[`mat-${p.sku}`]?.value || null, per };
+    }
+    const next = { ...SHOP, name: f.sname.value.trim() || 'هُفهف', cliq: f.cliq.value.trim(), footer: f.footer.value.trim(), hot: { ...HOT(), cupFils: cup, sugarPer: sugar, recipes } };
     await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }, logEvent('shop_settings', { before: SHOP, after: next })]);
     SHOP = next;
     if (S.screen === 'pos') { $('.topbar .brand').textContent = SHOP.name; }
