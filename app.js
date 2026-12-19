@@ -358,6 +358,7 @@ async function openShiftModal() {
   return new Promise(resolve => {
     let opened = false;
     const back = openModal(`<h2>فتح شفت ${closeBtn}</h2>
+      ${sync.account() ? '' : `<p class="alert">⚠️ هالجهاز مش مربوط بالسحابة، فالبيع رح يضل عليه بس وما بيوصل للمالك. الربط مرة وحدة للجهاز: افتح رابط الموظفين اللي بعته المالك (أو الإعدادات ← ☁️ الحفظ السحابي)، وبعدها كل شي بيترفع لحاله مع كل بيعة.</p>`}
       <form id="open">
         <label>كم في الدرج هلأ؟ (فكة البداية)</label>
         <input name="float" inputmode="decimal" class="num" placeholder="0.000" autofocus autocomplete="off">
@@ -1217,6 +1218,7 @@ function purchaseLine(p, barcode = null) {
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off">`
         : `<p class="muted">${p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}</p>`}
+        <div class="row"><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${p?.pack_size ?? ''}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
         <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الكمية (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
           <div><label>دفعت كله (دينار)</label><input name="total" inputmode="decimal" class="num" autocomplete="off"></div></div>
         <p class="muted" id="unit" style="font-size:.85rem"></p>
@@ -1232,15 +1234,18 @@ function purchaseLine(p, barcode = null) {
       const showUnit = () => {
         const q = parseQty(f.qty.value), t = parseJOD(f.total.value);
         const kilo = isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.name.value) || SUGAR_RE.test(f.name.value)) && !CUP_RE.test(f.name.value));
-        m.querySelector('#qlbl').textContent = kilo ? 'الكمية (كيلو)' : 'الكمية';
-        m.querySelector('#unit').textContent = q && t ? `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}` : '';
+        const per = parseQty(f.per.value);
+        m.querySelector('#qlbl').textContent = per ? 'كم علبة' : kilo ? 'الكمية (كيلو)' : 'الكمية';
+        m.querySelector('#unit').textContent = q && t ? (per ? `يعني ${qtyFmt(q * per)} حبة، الحبة بـ ${fmt(Math.round(t / (q * per)))} (العلبة ${fmt(Math.round(t / q))})` : `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}`) : '';
       };
-      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.name?.addEventListener('input', showUnit);
+      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.per.addEventListener('input', showUnit); f.name?.addEventListener('input', showUnit);
       m.querySelector('#ltype')?.addEventListener('click', showUnit);
       f.addEventListener('submit', e => {
         e.preventDefault();
         const warn = f.querySelector('.warn'); const say = t => { warn.hidden = false; warn.textContent = t; };
-        const qty = parseQty(f.qty.value); if (!qty) return say('اكتب الكمية، مثلاً 10');
+        const per = parseQty(f.per.value); if (f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
+        const boxes = parseQty(f.qty.value); if (!boxes) return say(per ? 'اكتب كم علبة' : 'اكتب الكمية، مثلاً 10');
+        const qty = per ? boxes * per : boxes;
         const total = parseJOD(f.total.value); if (total === null) return say('اكتب المبلغ بالدينار، مثلاً 25.000');
         let product = p;
         if (isNew) {
@@ -1255,7 +1260,8 @@ function purchaseLine(p, barcode = null) {
             status: forSale ? 'confirmed' : 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() };
           S.products.push(product); // so the next new item gets the next number
         }
-        line = { sku: product.sku, name: product.name, qty, totalFils: total, product, isNew };
+        if (per) product.pack_size = per;
+        line = { sku: product.sku, name: product.name, qty, totalFils: total, product, isNew, per };
         closeModal(back);
       });
     });
@@ -1338,6 +1344,14 @@ async function stockLevels() {
   return lv;
 }
 const LOW_STOCK = 3;
+// A cost can be typed per piece (0.200) or per box: "4.800/24" = a box of 24 for 4.800.
+function parseCost(v) {
+  const t = String(v ?? '').trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[÷\\]/g, '/');
+  if (!t.includes('/')) return parseJOD(t);
+  const [a, b] = t.split('/'); const box = parseJOD(a), n = parseQty(b);
+  return box != null && n ? Math.round(box / n) : null;
+}
+
 function parseCount(v) {
   const s = String(v ?? '').trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[٫,]/g, '.');
   if (s === '') return undefined;
@@ -1385,7 +1399,7 @@ function adminStock(body) {
           <label>الباركود</label><div class="row"><input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', p.barcode ?? ''))}" autocomplete="off"><button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
           <div class="row">
             ${p.status === 'supply' ? '' : `<div><label>سعر البيع</label><input data-f="price" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'price', p.price_fils != null ? fmt(p.price_fils) : ''))}" autocomplete="off"></div>`}
-            <div><label>التكلفة للحبة (اختياري)</label><input data-f="cost" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'cost', p.cost_fils != null ? fmt(p.cost_fils) : ''))}" placeholder="مش ضروري" autocomplete="off"></div>
+            <div><label>التكلفة للحبة (اختياري)</label><input data-f="cost" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'cost', p.cost_fils != null ? fmt(p.cost_fils) : ''))}" placeholder="0.200 أو علبة 4.800/24" autocomplete="off"></div>
           </div></div>` : ''}
       </div>`;
     }).join('');
@@ -1438,7 +1452,7 @@ function adminStock(body) {
       if (e.cost !== undefined) {
         const v = e.cost.trim();
         if (!v) next.cost_fils = null;
-        else { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: التكلفة`); continue; } next.cost_fils = f; }
+        else { const f = parseCost(v); if (f === null) { bad.push(`${p.name}: التكلفة`); continue; } next.cost_fils = f; }
       }
       if (next.barcode !== p.barcode || next.price_fils !== p.price_fils || next.cost_fils !== p.cost_fils) {
         next.updatedAt = at; ops.push({ store: 'products', value: next }); changed++;
@@ -1471,6 +1485,8 @@ function adminStock(body) {
 const pctFmt = (a, b) => b ? `${Math.round(a * 1000 / b) / 10}%` : '—';
 const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
 
+const dayOf = iso => new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Amman' });
+
 async function adminPerf(body, focus) {
   let period = 'month';
   body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
@@ -1487,22 +1503,29 @@ async function adminPerf(body, focus) {
   const draw = () => {
     const from = since();
     const items = new Map(), cats = new Map(), staff = new Map();
-    let rev = 0, revKnown = 0, cogs = 0, giftCost = 0, giftList = 0, invoices = 0;
+    let rev = 0, revKnown = 0, cogs = 0, giftCost = 0, giftList = 0, invoices = 0, assumedRev = 0;
+    const days = new Map(), saleRows = [];
     for (const s of sales) {
       if (s.at < from || voided.has(s.id)) continue;
+      const dayKey = dayOf(s.at), dd = days.get(dayKey) || { rev: 0, cost: 0, inv: 0, exp: 0 };
+      let sRev = 0, sCost = 0;
       const u = staff.get(s.userName) || { name: s.userName, inv: 0, rev: 0, profit: 0, gifts: 0, overrides: 0, voids: 0, short: 0, shifts: 0 };
       if (s.kind !== 'gift' && !s.legacy) { u.inv++; invoices++; }
       for (const l of s.lines) {
         const p = bySku.get(l.sku);
-        const unitCost = l.legacy ? legacyCost(l) : (l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? p?.cost_fils ?? null);
+        const realCost = l.legacy ? legacyCost(l) : (l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? p?.cost_fils ?? null);
+        // No cost entered yet: count it at its selling price (no profit) until the real cost is entered.
+        const unitCost = realCost ?? l.listFils ?? l.unitFils;
+        if (realCost == null) assumedRev += l.qty * l.unitFils;
         const lineRev = l.qty * l.unitFils;
         const lineCost = unitCost == null ? null : Math.round(l.qty * unitCost);
         const it = items.get(l.sku ?? l.name) || { name: l.name, cat: l.category, qty: 0, rev: 0, cost: 0, known: true, gifts: 0, est: !!l.legacy };
         it.qty += l.qty; it.rev += lineRev;
         if (lineCost == null) it.known = false; else it.cost += lineCost;
+        if (realCost == null) it.assumed = true;
         if (l.gift) { it.gifts += l.qty; giftList += l.qty * l.listFils; if (lineCost != null) giftCost += lineCost; }
         items.set(l.sku ?? l.name, it);
-        rev += lineRev; u.rev += lineRev;
+        rev += lineRev; u.rev += lineRev; sRev += lineRev; sCost += lineCost ?? 0;
         if (lineCost != null) { cogs += lineCost; revKnown += lineRev; u.profit += lineRev - lineCost; }
         if (l.gift) u.gifts += l.qty * l.listFils;
         if (l.overriddenBy) u.overrides++;
@@ -1511,6 +1534,8 @@ async function adminPerf(body, focus) {
         cats.set(l.category, c);
       }
       staff.set(s.userName, u);
+      dd.rev += sRev; dd.cost += sCost; if (!s.legacy && s.kind !== 'gift') dd.inv++; days.set(dayKey, dd);
+      saleRows.push({ s, rev: sRev, cost: sCost });
     }
     const saleUser = new Map(sales.map(s => [s.id, s.userName]));
     for (const v of voids) if (v.at >= from) { const u = staff.get(saleUser.get(v.saleId)); if (u) u.voids++; }
@@ -1539,11 +1564,19 @@ async function adminPerf(body, focus) {
       <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>` : '')
       || (focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '');
     const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
+    for (const e of exps) if (!e.voidedAt && e.at >= from) { const dd = days.get(dayOf(e.at)) || { rev: 0, cost: 0, inv: 0, exp: 0 }; dd.exp += e.amountFils; days.set(dayOf(e.at), dd); }
+    const dayHTML = `<h3>📅 يوم بيوم</h3><table class="ptable"><tr><th>اليوم</th><th>فواتير</th><th>مبيعات</th><th>ربح البيع</th><th>مصاريف</th><th>الصافي</th></tr>
+      ${[...days.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([d, v]) => `<tr><td>${d}</td><td class="num">${v.inv || '—'}</td><td class="num">${fmt(v.rev)}</td>
+        <td class="num ${tone(v.rev - v.cost)}">${fmt(v.rev - v.cost)}</td><td class="num">${v.exp ? fmt(v.exp) : '—'}</td><td class="num ${tone(v.rev - v.cost - v.exp)}">${fmt(v.rev - v.cost - v.exp)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">ما في حركة</td></tr>'}</table>`;
+    const saleHTML = `<details><summary><b>🧾 بيعة ببيعة</b> <span class="muted">(${saleRows.length})</span></summary><table class="ptable"><tr><th>الوقت</th><th>الموظف</th><th>شو انباع</th><th>المجموع</th><th>الربح</th></tr>
+      ${saleRows.sort((a, b) => b.s.at.localeCompare(a.s.at)).slice(0, 300).map(r => `<tr><td>${r.s.legacy ? dayOf(r.s.at) : dtm(r.s.at)}</td><td>${esc(r.s.userName || '')}</td>
+        <td>${r.s.lines.map(l => `${l.qty > 1 ? qtyFmt(l.qty) + '× ' : ''}${esc(l.name)}`).join('، ')}${r.s.kind === 'gift' ? ' <span class="muted">(هدية)</span>' : ''}</td>
+        <td class="num">${fmt(r.rev)}</td><td class="num ${tone(r.rev - r.cost)}">${fmt(r.rev - r.cost)}</td></tr>`).join('')}</table></details>`;
     const gross = revKnown - cogs, net = gross - expTotal;
     const unknownRev = rev - revKnown;
     const rows = [...items.values()].sort((a, b) => (b.known ? b.rev - b.cost : -1e12) - (a.known ? a.rev - a.cost : -1e12));
     const losers = rows.filter(r => r.known && r.rev - r.cost < 0);
-    const noCost = rows.filter(r => !r.known);
+    const noCost = rows.filter(r => r.assumed);
 
     body.querySelector('#pbody').innerHTML = (focus === 'coffee' ? coffeeHTML + '<hr>' : '') + `
       <div class="tiles">
@@ -1552,7 +1585,7 @@ async function adminPerf(body, focus) {
         <div class="tile"><small>المصاريف</small><b class="num">${fmt(expTotal)}</b><small>مي، غاز، إيجار…</small></div>
         <div class="tile ${net >= 0 ? 'good' : 'bad'}"><small>الصافي</small><b class="num">${fmt(net)}</b><small>${net >= 0 ? 'رايح للربح ✓' : 'رايح للخسارة ✗'}</small></div>
       </div>
-      ${unknownRev ? `<p class="alert">⚠️ مبيعات بقيمة <b class="num">${fmt(unknownRev)}</b> أصنافها بدون تكلفة، فما دخلت بحساب الربح. سجّل مشترياتها أو اكتب تكلفتها من "الأصناف والأسعار".</p>` : ''}
+      ${assumedRev ? `<p class="alert">⚠️ مبيعات بقيمة <b class="num">${fmt(assumedRev)}</b> أصنافها لسا بدون تكلفة، فانحسبت تكلفتها = سعر البيع (ربحها صفر). دخّل التكلفة من 📦 المخزون أو مع الشراء، والربح بيتصحح لحاله.</p>` : ''}
       ${giftList ? `<p class="muted">هدايا: قيمتها ${fmt(giftList)}، كلّفت ${fmt(giftCost)} (محسوبة بالربح).</p>` : ''}
       ${losers.length ? `<p class="alert" style="border-color:var(--bad)">🔻 أصناف عم تخسر: ${losers.map(r => esc(r.name)).join('، ')}</p>` : ''}
 
@@ -1561,13 +1594,15 @@ async function adminPerf(body, focus) {
         ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? (c === 'legacy_goods' ? 'بضاعة وقهوة (قبل السستم)' : c)}</td><td class="num">${fmt(v.rev)}</td>
           <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
 
+      ${dayHTML}
+      ${saleHTML}
       ${focus === 'coffee' ? '' : coffeeHTML}
       <h3>كل صنف</h3>
       <table class="ptable"><tr><th>الصنف</th><th>بيع</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
-        ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}${r.est ? ' <span class="muted">(الربح تقديري)</span>' : ''}</td>
+        ${rows.map(r => { const pr = r.rev - r.cost; return `<tr><td>${esc(r.name)}${r.gifts ? ` <span class="muted">(${qtyFmt(r.gifts)} هدية)</span>` : ''}${r.est ? ' <span class="muted">(الربح تقديري)</span>' : r.assumed ? ' <span class="muted">(بدون تكلفة)</span>' : ''}</td>
           <td class="num">${qtyFmt(r.qty)}</td><td class="num">${fmt(r.rev)}</td>
           ${r.known ? `<td class="num ${tone(pr)}">${fmt(pr)}</td><td class="num ${tone(pr)}">${pctFmt(pr, r.rev)}</td>` : '<td colspan="2" class="muted">بدون تكلفة</td>'}</tr>`; }).join('') || '<tr><td colspan="5" class="muted">ما في بيع بهالفترة</td></tr>'}</table>
-      ${noCost.length ? `<p class="muted" style="font-size:.8rem">${noCost.length} صنف بدون تكلفة.</p>` : ''}
+      ${noCost.length ? `<p class="muted" style="font-size:.8rem">${noCost.length} صنف تكلفته مفترضة = سعر البيع.</p>` : ''}
 
       <h3>الموظفين</h3>
       <table class="ptable"><tr><th>الاسم</th><th>فواتير</th><th>مبيعات</th><th>ربح</th><th>هدايا</th><th>تعديل سعر</th><th>إلغاء</th><th>فرق الدرج</th></tr>
@@ -1762,7 +1797,7 @@ function editProduct(p, after) {
       let price = p?.price_fils ?? null;
       if (!p?.price_presets) { price = parseJOD(form.price.value); if (price === null) return say('السعر مش صحيح'); }
       let cost = p?.cost_fils ?? null;
-      if (form.cost.value.trim()) { cost = parseJOD(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
+      if (form.cost.value.trim()) { cost = parseCost(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
       const barcode = form.barcode.value.trim() || null;
       const clash = barcode && S.products.find(x => x.barcode === barcode && x.sku !== p?.sku);
       if (clash) return say(`الباركود مربوط بـ ${clash.name}`);
