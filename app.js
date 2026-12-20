@@ -1245,7 +1245,8 @@ function purchaseLine(p, barcode = null) {
           <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off">`
         : `<p class="muted">${p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}</p>`}
         <div class="row"><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${p?.pack_size ?? ''}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
-        <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الكمية (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
+        <div class="seg" id="kq" ${isKiloItem(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
+        <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
           <div><label>دفعت كله (دينار)</label><input name="total" inputmode="decimal" class="num" autocomplete="off"></div></div>
         <p class="muted" id="unit" style="font-size:.85rem"></p>
         <p class="warn" hidden></p>
@@ -1261,9 +1262,18 @@ function purchaseLine(p, barcode = null) {
         const q = parseQty(f.qty.value), t = parseJOD(f.total.value);
         const kilo = isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.name.value) || SUGAR_RE.test(f.name.value)) && !CUP_RE.test(f.name.value));
         const per = parseQty(f.per.value);
-        m.querySelector('#qlbl').textContent = per ? 'كم علبة' : kilo ? 'الكمية (كيلو)' : 'الكمية';
+        m.querySelector('#qlbl').textContent = per ? 'كم علبة' : kilo ? 'الوزن (كيلو)' : 'الكمية';
+        m.querySelector('#kq').hidden = !kilo || !!per;
+        f.qty.placeholder = kilo ? '0.25 = ربع، أو 250غ' : '';
+        if (kilo && q && !per) {
+          const bean = isBean(p) || (isNew && COFFEE_RE.test(f.name.value));
+          const cups = bean ? Math.round(q * CUPS_PER_KG) : 0, w = q < 1 ? `${Math.round(q * 1000)} غرام` : `${qtyFmt(+q.toFixed(3))} كيلو`;
+          m.querySelector('#unit').innerHTML = `${w}${t ? ` · الكيلو بـ <b class="num">${fmt(Math.round(t / q))}</b>` : ''}${cups ? ` · بيطلع تقريباً <b class="num">${cups}</b> كاسة${t ? ` · بن الكاسة بـ <b class="num">${fmt(Math.round(t / cups))}</b>` : ''}` : ''}`;
+          return;
+        }
         m.querySelector('#unit').textContent = q && t ? (per ? `يعني ${qtyFmt(q * per)} حبة، الحبة بـ ${fmt(Math.round(t / (q * per)))} (العلبة ${fmt(Math.round(t / q))})` : `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}`) : '';
       };
+      m.querySelector('#kq').addEventListener('click', e => { const b = e.target.closest('[data-kg]'); if (!b) return; f.qty.value = b.dataset.kg; showUnit(); f.total.focus(); });
       f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.per.addEventListener('input', showUnit); f.name?.addEventListener('input', showUnit);
       m.querySelector('#ltype')?.addEventListener('click', showUnit);
       f.addEventListener('submit', e => {
@@ -1301,8 +1311,9 @@ function purchaseLine(p, barcode = null) {
 /* ---------- hot drinks: what each cup really costs ----------
    Every hot drink uses its own material (coffee, Nescafe, hot chocolate, herbs...) bought by the kilo or pack,
    plus sugar and one paper cup. Cost per cup = material price / cups per unit + sugar share + paper cup.
-   "Cups per unit" starts as an estimate (coffee: 50 a kilo) and is checked against reality every time
+   "Cups per unit" starts as an estimate (coffee: 20 a kilo) and is checked against reality every time
    the material is counted: cups sold up to that count / units actually used. */
+const CUPS_PER_KG = 20; // Radwan, 2026-12-20: about 20 cups come out of each kilo
 const COFFEE_RE = /قهو|(^|\s)بن(\s|$)|coffee/i;
 const CUP_RE = /كاس|cup/i;
 const SUGAR_RE = /سكر|sugar/i;
@@ -1311,7 +1322,7 @@ const newest = list => list.sort((a, b) => (b.last_bought_at || '').localeCompar
 const cupItem = () => newest(supplies().filter(p => CUP_RE.test(p.name)));
 const sugarItem = () => newest(supplies().filter(p => SUGAR_RE.test(p.name) && !CUP_RE.test(p.name)));
 const isBean = p => p?.status === 'supply' && COFFEE_RE.test(p.name) && !CUP_RE.test(p.name) && !SUGAR_RE.test(p.name);
-const isKiloItem = p => isBean(p) || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
+const isKiloItem = p => isBean(p) || !!p?.by_weight || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
 const isHotDrink = p => p && p.status !== 'supply' && p.category === 'hot';
 const HOT = () => SHOP.hot || {};
 function defaultMat(p) {
@@ -1322,7 +1333,9 @@ function defaultMat(p) {
 function recipeOf(p) {
   const r = HOT().recipes?.[p.sku] || {};
   const mat = r.mat !== undefined ? (S.products.find(x => x.sku === r.mat) ?? null) : defaultMat(p);
-  const per = r.per ?? (/قهوة/.test(p.name) ? (SHOP.coffee?.cupsPerKg || 50) : null);
+  const coffee = /قهوة/.test(p.name);
+  let per = r.per ?? (coffee ? (SHOP.coffee?.cupsPerKg || CUPS_PER_KG) : null);
+  if (coffee && per === 50) per = CUPS_PER_KG; // 50 was the first guess; the real figure is about 20
   return { mat, per };
 }
 const cupFils = () => HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
