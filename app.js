@@ -4,6 +4,7 @@
 import * as db from './db.js';
 import { SEED_PRODUCTS } from './seed.js';
 import * as sync from './sync.js';
+import { find as findItems } from './search.js';
 
 let SHOP = { name: 'هُفهف', cliq: '', footer: 'شكراً لزيارتكم' }; // owner can change these in Settings
 const brandName = () => esc(SHOP.name);
@@ -443,7 +444,7 @@ function renderTopbar() {
 function renderGrid() {
   const q = S.q.trim().toLowerCase();
   let list = S.products.filter(visible);
-  if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q) || p.barcode === q);
+  if (q) list = findItems(list, q, p => p.name, p => p.sku.toLowerCase() === q || p.barcode === q);
   else if (S.cat !== 'all') list = list.filter(p => p.category === S.cat);
   $('#grid').innerHTML = list.length ? list.map(p => `
     <button class="prod ${p.department === 'tobacco' ? 'tobacco' : ''} ${p.status === 'review_variant_price' ? 'review' : ''}" data-act="add" data-sku="${p.sku}">
@@ -606,7 +607,7 @@ function pickProduct(title) {
       <div class="list" id="pp-list" style="max-height:50dvh;overflow:auto"></div>`, m => {
       const draw = () => {
         const q = m.querySelector('#pp-q').value.trim().toLowerCase();
-        const list = S.products.filter(p => !q || p.name.toLowerCase().includes(q)).slice(0, 60);
+        const list = (q ? findItems(S.products, q) : S.products).slice(0, 60);
         m.querySelector('#pp-list').innerHTML = list.map(p => `<button class="item" style="text-align:start" data-sku="${p.sku}">${esc(p.name)} <span class="muted num">${p.price_fils != null ? fmt(p.price_fils) : ''}</span>${p.barcode ? ' <span class="badge">عليه باركود</span>' : ''}</button>`).join('');
       };
       m.querySelector('#pp-q').addEventListener('input', draw);
@@ -1402,7 +1403,7 @@ function adminStock(body) {
   const draw = () => {
     const q = body.querySelector('#sq').value.trim().toLowerCase();
     let list = S.products.filter(p => p.status !== 'inactive' && p.status !== 'inactive_planned' && !p.price_presets);
-    if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || (p.barcode || '') === q);
+    if (q) list = findItems(list, q, p => p.name, p => (p.barcode || '') === q);
     if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
     if (filter === 'info') list = list.filter(p => !hasBarcode(p) || !hasPrice(p));
     if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.counted && lv.get(p.sku).qty <= LOW_STOCK);
@@ -1858,7 +1859,7 @@ function adminProducts(body) {
     if (filter === 'review') list = list.filter(p => p.status === 'review_variant_price');
     if (filter === 'nobarcode') list = list.filter(p => !p.barcode && !p.price_presets);
     if (filter === 'off') list = list.filter(p => !visible(p));
-    if (q) list = list.filter(p => p.name.toLowerCase().includes(q) || p.sku.toLowerCase().includes(q));
+    if (q) list = findItems(list, q, p => p.name, p => p.sku.toLowerCase() === q);
     body.querySelector('#alist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => `
       <button class="item" style="text-align:start" data-sku="${p.sku}">
         <div class="row"><b>${esc(p.name)}</b><span class="num" style="text-align:end">${p.price_fils != null ? fmt(p.price_fils) : 'متغير'}</span></div>
