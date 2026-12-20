@@ -110,6 +110,17 @@ export async function members() {
   const r = await rest('GET', `/shops/${session.uid}/members?pageSize=100`);
   return (r.documents || []).map(d => ({ id: d.name.split('/').pop(), code: d.fields?.code?.stringValue, at: d.fields?.at?.timestampValue, ua: d.fields?.ua?.stringValue || '' }));
 }
+// Each phone reports who is using it and when it last synced, so the owner can see a phone that stopped syncing.
+let who = null;
+export function setWho(name) { who = name; }
+async function heartbeat(pending) {
+  const info = { user: who, ua: navigator.userAgent.slice(0, 160), pending, staff: !!session.staff };
+  await fs(':commit', { writes: [{ update: { name: `${shopPath()}/devices/${session.uid}`, fields: { j: { stringValue: JSON.stringify(info) } } }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] }] });
+}
+export async function devices() {
+  const r = await rest('GET', `/shops/${shopId()}/devices?pageSize=100`);
+  return (r.documents || []).map(d => { let j = {}; try { j = JSON.parse(d.fields?.j?.stringValue || '{}'); } catch { /* skip */ } return { id: d.name.split('/').pop(), t: d.fields?.t?.timestampValue, ...j }; });
+}
 export async function removeMember(id) {
   await fs(':commit', { writes: [{ delete: `${root()}/shops/${session.uid}/members/${id}` }] });
 }
@@ -236,6 +247,7 @@ export function syncNow() {
     state.busy = true; state.error = null; emit();
     try {
       await push();
+      await heartbeat((await db.outbox()).length).catch(() => {});
       const got = await pull();
       session.lastSync = state.lastSync = new Date().toISOString();
       save();

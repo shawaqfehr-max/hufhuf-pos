@@ -119,9 +119,10 @@ export async function outboxDone(entries) {
   return txDone(tx);
 }
 // Queue every syncable record (first link to the cloud, or after a restore).
+// Untouched starting items (from seed.js) are never sent: they would overwrite what was entered on other phones.
 export async function queueEverything() {
   const items = [];
-  for (const store of SYNC_STORES) for (const value of await all(store)) items.push({ store, value });
+  for (const store of SYNC_STORES) for (const value of await all(store)) if (!(store === 'products' && isSeedCopy(value))) items.push({ store, value });
   for (const key of SYNC_META) { const v = await get('meta', key); if (v) items.push({ store: 'meta', value: v }); }
   const db = await open();
   const tx = db.transaction(OUTBOX, 'readwrite');
@@ -129,19 +130,35 @@ export async function queueEverything() {
   await txDone(tx);
   return items.length;
 }
-// Records that came from the cloud. A record with a change still waiting to go up keeps the local copy.
+// When a record last changed. Untouched starting items count as oldest of all.
+export const SEED_TIME = '2000-01-01T00:00:00.000Z';
+export const isSeedCopy = v => v?.updatedAt === SEED_TIME;
+const stamp = v => v?.updatedAt || v?.voidedAt || v?.closedAt || v?.at || v?.openedAt || '';
+
+// Records that came from the cloud. The newer copy wins: a record with a change still waiting to go up,
+// or a local copy changed later than the cloud's, is kept (and sent up again so the cloud gets it too).
 export async function applyRemote(rows) {
   if (!rows.length) return 0;
   const db = await open();
   const names = [...new Set([...rows.map(r => r.store), OUTBOX])];
   const tx = db.transaction(names, 'readwrite');
   const ob = tx.objectStore(OUTBOX);
-  let applied = 0;
+  let applied = 0, requeued = 0;
   for (const { store, value } of rows) {
-    const req = ob.get(`${store}/${keyOf(store, value)}`);
-    req.onsuccess = () => { if (!req.result) { tx.objectStore(store).put(value); applied++; } };
+    const k = keyOf(store, value);
+    const req = ob.get(`${store}/${k}`);
+    req.onsuccess = () => {
+      if (req.result) return;
+      const cur = tx.objectStore(store).get(k);
+      cur.onsuccess = () => {
+        const mine = cur.result;
+        if (mine && !isSeedCopy(mine) && stamp(mine) > stamp(value)) { ob.put({ k: `${store}/${k}`, store, key: k }); requeued++; return; }
+        tx.objectStore(store).put(value); applied++;
+      };
+    };
   }
   await txDone(tx);
+  if (requeued) onWrite();
   return applied;
 }
 
