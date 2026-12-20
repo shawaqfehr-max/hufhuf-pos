@@ -1311,9 +1311,9 @@ function purchaseLine(p, barcode = null) {
 /* ---------- hot drinks: what each cup really costs ----------
    Every hot drink uses its own material (coffee, Nescafe, hot chocolate, herbs...) bought by the kilo or pack,
    plus sugar and one paper cup. Cost per cup = material price / cups per unit + sugar share + paper cup.
-   "Cups per unit" starts as an estimate (coffee: 20 a kilo) and is checked against reality every time
+   "Cups per unit" starts as an estimate (coffee: 50 a kilo) and is checked against reality every time
    the material is counted: cups sold up to that count / units actually used. */
-const CUPS_PER_KG = 20; // Radwan, 2026-12-20: about 20 cups come out of each kilo
+const CUPS_PER_KG = 50; // Radwan confirmed 2026-12-20: about 50 cups come out of each kilo
 const COFFEE_RE = /قهو|(^|\s)بن(\s|$)|coffee/i;
 const CUP_RE = /كاس|cup/i;
 const SUGAR_RE = /سكر|sugar/i;
@@ -1335,7 +1335,6 @@ function recipeOf(p) {
   const mat = r.mat !== undefined ? (S.products.find(x => x.sku === r.mat) ?? null) : defaultMat(p);
   const coffee = /قهوة/.test(p.name);
   let per = r.per ?? (coffee ? (SHOP.coffee?.cupsPerKg || CUPS_PER_KG) : null);
-  if (coffee && per === 50) per = CUPS_PER_KG; // 50 was the first guess; the real figure is about 20
   return { mat, per };
 }
 const cupFils = () => HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
