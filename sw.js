@@ -1,6 +1,6 @@
 // Keeps the app working with no internet: the app files are cached on first visit.
 // Bump VERSION whenever any app file changes so phones pick up the update.
-const VERSION = 'hufhuf-v23';
+const VERSION = 'hufhuf-v24';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'db.js', 'seed.js', 'manifest.webmanifest', 'icon.svg', 'sync.js', 'search.js', 'vendor/zxing.min.js'];
 
 self.addEventListener('install', e => {

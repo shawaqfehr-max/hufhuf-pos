@@ -157,7 +157,9 @@ async function fs(path, body) {
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = Array.isArray(json) ? json[0]?.error?.message : json?.error?.message;
-    throw new Error(res.status === 403 ? 'السحابة رفضت: تأكد من الحساب' : (msg || `HTTP ${res.status}`));
+    const err = new Error(res.status === 403 ? 'السحابة رفضت: تأكد من الحساب' : (msg || `HTTP ${res.status}`));
+    err.busy = res.status === 409 || res.status >= 500; // two phones sending at once: try again soon
+    throw err;
   }
   return json;
 }
@@ -202,14 +204,21 @@ async function push() {
 // Download what changed on other devices since the last pull of each store.
 async function pull() {
   let got = 0;
+  // Once per device: read everything again, to bring back records an earlier version may have skipped.
+  if (session.pullVersion !== 2) { session.pulled = {}; session.pullVersion = 2; save(); }
   for (const store of [...db.SYNC_STORES, 'meta']) {
-    let since = session.pulled?.[store] || '1970-01-01T00:00:00Z';
+    let last = session.pulled?.[store] || null, cursor = null;
+    // Look ten seconds back each time: a record another phone was still sending during our last look
+    // carries an earlier time, and would otherwise be skipped for good.
+    const since = last ? new Date(Date.parse(last) - 10_000).toISOString() : '1970-01-01T00:00:00Z';
     for (;;) {
       const rows = await fs(`/shops/${shopId()}:runQuery`, {
         structuredQuery: {
           from: [{ collectionId: store }],
           where: { fieldFilter: { field: { fieldPath: 't' }, op: 'GREATER_THAN', value: { timestampValue: since } } },
-          orderBy: [{ field: { fieldPath: 't' }, direction: 'ASCENDING' }],
+          // Records sent together share one time, so pages continue from the exact record, not from its time.
+          orderBy: [{ field: { fieldPath: 't' }, direction: 'ASCENDING' }, ...(cursor ? [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }] : [])],
+          ...(cursor ? { startAt: { values: cursor, before: false } } : {}),
           limit: PAGE,
         },
       });
@@ -220,8 +229,10 @@ async function pull() {
         try { values.push({ store, value: JSON.parse(d.fields.j.stringValue) }); } catch { /* skip a broken record */ }
       }
       got += await db.applyRemote(values);
-      since = docs[docs.length - 1].fields.t.timestampValue;
-      session.pulled = { ...(session.pulled || {}), [store]: since };
+      const end = docs[docs.length - 1];
+      last = end.fields.t.timestampValue;
+      cursor = [{ timestampValue: last }, { referenceValue: end.name }];
+      session.pulled = { ...(session.pulled || {}), [store]: last };
       save();
       if (docs.length < PAGE) break;
     }
@@ -254,7 +265,7 @@ export function syncNow() {
       return got;
     } catch (e) {
       state.error = !navigator.onLine ? 'ما في إنترنت، رح نكمّل لما يرجع' : e.message;
-      if (e.net || !navigator.onLine) { clearTimeout(retryTimer); retryTimer = setTimeout(() => runHook?.(), 20_000); }
+      if (e.net || !navigator.onLine || e.busy) { clearTimeout(retryTimer); retryTimer = setTimeout(() => runHook?.(), 20_000); }
       return 0;
     } finally {
       state.busy = false; running = null;

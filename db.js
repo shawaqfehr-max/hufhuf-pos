@@ -48,10 +48,27 @@ function open() {
       if (!products.indexNames.contains('barcode')) products.createIndex('barcode', 'barcode', { unique: false });
       if (!db.objectStoreNames.contains(OUTBOX)) db.createObjectStore(OUTBOX, { keyPath: 'k' });
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      req.result.onclose = () => { dbPromise = null; };
+      req.result.onversionchange = () => { req.result.close(); dbPromise = null; };
+      resolve(req.result);
+    };
+    req.onerror = () => { dbPromise = null; reject(req.error); };
   });
   return dbPromise;
+}
+
+// Phones (iPhone above all) close the storage connection while the app sleeps in the background.
+// Every read or write then fails until it is opened again, so: reopen and do it once more.
+// Repeating is safe: a transaction is all or nothing, and records are written by their id.
+const LOST = ['InvalidStateError', 'UnknownError', 'AbortError'];
+async function alive(work) {
+  try { return await work(await open()); } catch (e) {
+    if (e && !LOST.includes(e.name)) throw e; // a dropped transaction can also carry no error at all
+    dbPromise?.then(d => d.close()).catch(() => {});
+    dbPromise = null;
+    return work(await open());
+  }
 }
 
 function done(req) {
@@ -62,18 +79,15 @@ function done(req) {
 }
 
 export async function get(store, key) {
-  const db = await open();
-  return done(db.transaction(store).objectStore(store).get(key));
+  return alive(db => done(db.transaction(store).objectStore(store).get(key)));
 }
 
 export async function all(store) {
-  const db = await open();
-  return done(db.transaction(store).objectStore(store).getAll());
+  return alive(db => done(db.transaction(store).objectStore(store).getAll()));
 }
 
 export async function byIndex(store, index, value) {
-  const db = await open();
-  return done(db.transaction(store).objectStore(store).index(index).getAll(value));
+  return alive(db => done(db.transaction(store).objectStore(store).index(index).getAll(value)));
 }
 
 export async function put(store, value) {
@@ -91,32 +105,32 @@ function txDone(tx) {
 // Write several records across stores in one transaction: all or nothing.
 // local: true keeps the write on this device (used for the built-in price list).
 export async function putMany(items, { local = false } = {}) {
-  const db = await open();
   const names = [...new Set([...items.map(i => i.store), OUTBOX])];
-  const tx = db.transaction(names, 'readwrite');
   let queued = 0;
-  for (const { store, value } of items) {
-    tx.objectStore(store).put(value);
-    if (!local && syncs(store, value)) {
-      const key = keyOf(store, value);
-      tx.objectStore(OUTBOX).put({ k: `${store}/${key}`, store, key });
-      queued++;
+  await alive(db => {
+    const tx = db.transaction(names, 'readwrite');
+    queued = 0;
+    for (const { store, value } of items) {
+      tx.objectStore(store).put(value);
+      if (!local && syncs(store, value)) { tx.objectStore(OUTBOX).put(waiting(store, keyOf(store, value))); queued++; }
     }
-  }
-  await txDone(tx);
+    return txDone(tx);
+  });
   if (queued) onWrite();
 }
 
 /* ---- used by sync.js ---- */
+// v marks this very change: if the record changes again while it is being sent, it stays in the queue.
+const waiting = (store, key) => ({ k: `${store}/${key}`, store, key, v: `${Date.now()}-${Math.random()}` });
 export async function outbox() {
-  const db = await open();
-  return done(db.transaction(OUTBOX).objectStore(OUTBOX).getAll());
+  return alive(db => done(db.transaction(OUTBOX).objectStore(OUTBOX).getAll()));
 }
 export async function outboxDone(entries) {
-  const db = await open();
-  const tx = db.transaction(OUTBOX, 'readwrite');
-  for (const e of entries) tx.objectStore(OUTBOX).delete(e.k);
-  return txDone(tx);
+  return alive(db => {
+    const tx = db.transaction(OUTBOX, 'readwrite'), ob = tx.objectStore(OUTBOX);
+    for (const e of entries) { const r = ob.get(e.k); r.onsuccess = () => { if (r.result && r.result.v === e.v) ob.delete(e.k); }; }
+    return txDone(tx);
+  });
 }
 // Queue every syncable record (first link to the cloud, or after a restore).
 // Untouched starting items (from seed.js) are never sent: they would overwrite what was entered on other phones.
@@ -124,10 +138,11 @@ export async function queueEverything() {
   const items = [];
   for (const store of SYNC_STORES) for (const value of await all(store)) if (!(store === 'products' && isSeedCopy(value))) items.push({ store, value });
   for (const key of SYNC_META) { const v = await get('meta', key); if (v) items.push({ store: 'meta', value: v }); }
-  const db = await open();
-  const tx = db.transaction(OUTBOX, 'readwrite');
-  for (const { store, value } of items) { const key = keyOf(store, value); tx.objectStore(OUTBOX).put({ k: `${store}/${key}`, store, key }); }
-  await txDone(tx);
+  await alive(db => {
+    const tx = db.transaction(OUTBOX, 'readwrite');
+    for (const { store, value } of items) tx.objectStore(OUTBOX).put(waiting(store, keyOf(store, value)));
+    return txDone(tx);
+  });
   return items.length;
 }
 // When a record last changed. Untouched starting items count as oldest of all.
@@ -139,25 +154,28 @@ const stamp = v => v?.updatedAt || v?.voidedAt || v?.closedAt || v?.at || v?.ope
 // or a local copy changed later than the cloud's, is kept (and sent up again so the cloud gets it too).
 export async function applyRemote(rows) {
   if (!rows.length) return 0;
-  const db = await open();
   const names = [...new Set([...rows.map(r => r.store), OUTBOX])];
-  const tx = db.transaction(names, 'readwrite');
-  const ob = tx.objectStore(OUTBOX);
   let applied = 0, requeued = 0;
-  for (const { store, value } of rows) {
-    const k = keyOf(store, value);
-    const req = ob.get(`${store}/${k}`);
-    req.onsuccess = () => {
-      if (req.result) return;
-      const cur = tx.objectStore(store).get(k);
-      cur.onsuccess = () => {
-        const mine = cur.result;
-        if (mine && !isSeedCopy(mine) && stamp(mine) > stamp(value)) { ob.put({ k: `${store}/${k}`, store, key: k }); requeued++; return; }
-        tx.objectStore(store).put(value); applied++;
+  await alive(db => {
+    const tx = db.transaction(names, 'readwrite');
+    const ob = tx.objectStore(OUTBOX);
+    applied = 0; requeued = 0;
+    for (const { store, value } of rows) {
+      const k = keyOf(store, value);
+      const req = ob.get(`${store}/${k}`);
+      req.onsuccess = () => {
+        if (req.result) return;
+        const cur = tx.objectStore(store).get(k);
+        cur.onsuccess = () => {
+          const mine = cur.result;
+          if (mine && JSON.stringify(mine) === JSON.stringify(value)) return; // already here
+          if (mine && !isSeedCopy(mine) && stamp(mine) > stamp(value)) { ob.put(waiting(store, k)); requeued++; return; }
+          tx.objectStore(store).put(value); applied++;
+        };
       };
-    };
-  }
-  await txDone(tx);
+    }
+    return txDone(tx);
+  });
   if (requeued) onWrite();
   return applied;
 }
@@ -179,15 +197,16 @@ export function isBackup(dump) {
 }
 export async function replaceAll(dump) {
   if (!isBackup(dump)) throw new Error('not a HUFHUF backup');
-  const db = await open();
   const names = Object.keys(STORES);
-  const tx = db.transaction(names, 'readwrite');
-  for (const name of names) {
-    const s = tx.objectStore(name);
-    s.clear();
-    for (const row of dump[name] || []) s.put(row);
-  }
-  await txDone(tx);
+  await alive(db => {
+    const tx = db.transaction(names, 'readwrite');
+    for (const name of names) {
+      const s = tx.objectStore(name);
+      s.clear();
+      for (const row of dump[name] || []) s.put(row);
+    }
+    return txDone(tx);
+  });
   await queueEverything();
   onWrite();
 }

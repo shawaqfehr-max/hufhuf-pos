@@ -102,6 +102,7 @@ h1, h2, h3 { margin: 0 0 8px; }
 @media (min-width: 700px) { .modal-back { place-items: center; } .modal { border-radius: 18px; } }
 .modal h2 { display: flex; align-items: center; gap: 8px; }
 .modal h2 .x { margin-inline-start: auto; }
+.seg[hidden] { display: none !important; }
 .seg { display: grid; grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); gap: 6px; margin-bottom: 12px; }
 .seg button[aria-pressed="true"] { background: var(--bean); color: #fff; border-color: var(--bean); }
 .quick { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 8px 0; }

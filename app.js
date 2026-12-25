@@ -85,6 +85,14 @@ function logEvent(type, data = {}) {
   };
 }
 
+// Nothing may fail silently: if something did not go through, say so on the screen.
+document.addEventListener('submit', e => e.preventDefault(), true); // a form must never reload the app and lose what was typed
+addEventListener('error', e => { if (e.error) toast('صار خلل بالتطبيق. سكّره وافتحه، وإذا رجع خبّر المالك', true); });
+addEventListener('unhandledrejection', e => {
+  if (e.reason?.name === 'NotAllowedError') return; // camera or sound refused by the person
+  toast('ما زبطت العملية وما انحفظ شي. جرّب كمان مرة، وإذا ضلت سكّر التطبيق وافتحه', true);
+});
+
 /* ---------- modals (stacked) ---------- */
 function openModal(html, onMount) {
   const back = document.createElement('div');
@@ -1158,7 +1166,9 @@ function openExpense(after) {
     });
     f.addEventListener('submit', async e => {
       e.preventDefault();
-      const warn = f.querySelector('.warn'); const say = t => { warn.hidden = false; warn.textContent = t; };
+      const warn = f.querySelector('.warn'); const say = t => { warn.hidden = false; warn.textContent = t; toast(t, true); };
+      const btn = f.querySelector('.btn-primary'); if (btn.disabled) return;
+      warn.hidden = true;
       if (!kind) return say('اختار نوع المصروف');
       const kindName = kind === 'other' ? f.other.value.trim() : EXPENSE_KINDS.find(k => k[0] === kind)[1];
       if (!kindName) return say('اكتب شو المصروف');
@@ -1166,7 +1176,10 @@ function openExpense(after) {
       if (!amount) return say('اكتب المبلغ بالدينار، مثلاً 1.500');
       const rec = { id: uuid(), at: nowISO(), userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null,
         kind, kindName, amountFils: amount, paidFrom: paid(), note: f.note.value.trim() || null };
-      await db.putMany([{ store: 'expenses', value: rec }, logEvent('expense', { id: rec.id, kind, amountFils: amount, paidFrom: rec.paidFrom })]);
+      btn.disabled = true;
+      try {
+        await db.putMany([{ store: 'expenses', value: rec }, logEvent('expense', { id: rec.id, kind, amountFils: amount, paidFrom: rec.paidFrom })]);
+      } catch { btn.disabled = false; return say('ما انحفظ المصروف. جرّب كمان مرة، وإذا ضلت سكّر التطبيق وافتحه'); }
       closeModal(back); after?.(); toast(`انحفظ المصروف ${fmt(amount)}`);
     });
   });
@@ -1274,7 +1287,7 @@ function purchaseLine(p, barcode = null) {
         m.querySelector('#unit').textContent = q && t ? (per ? `يعني ${qtyFmt(q * per)} حبة، الحبة بـ ${fmt(Math.round(t / (q * per)))} (العلبة ${fmt(Math.round(t / q))})` : `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}`) : '';
       };
       m.querySelector('#kq').addEventListener('click', e => { const b = e.target.closest('[data-kg]'); if (!b) return; f.qty.value = b.dataset.kg; showUnit(); f.total.focus(); });
-      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.per.addEventListener('input', showUnit); f.name?.addEventListener('input', showUnit);
+      f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.per.addEventListener('input', showUnit); if (isNew) f.elements.name.addEventListener('input', showUnit); // f.name is the form's own name when there is no such field
       m.querySelector('#ltype')?.addEventListener('click', showUnit);
       f.addEventListener('submit', e => {
         e.preventDefault();
