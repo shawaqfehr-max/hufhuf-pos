@@ -23,6 +23,12 @@ const CATEGORIES = [
   { id: 'other', name: 'أخرى' },
   { id: 'all', name: 'الكل' },
 ];
+// Sections the shop added itself: SHOP.cats = [{ id, name, removed? }]. A removed one keeps its name for old sales.
+const ownCats = () => (SHOP.cats || []).filter(c => !c.removed);
+const allCats = () => [...CATEGORIES.slice(0, -2), ...ownCats(), ...CATEGORIES.slice(-2)];
+const pickCats = () => allCats().filter(c => c.id !== 'all');
+const catName = id => [...CATEGORIES, ...(SHOP.cats || [])].find(c => c.id === id)?.name ?? id;
+const catOptions = sel => pickCats().map(c => `<option value="${c.id}" ${sel === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
 const DEPT_OF = c => (c === 'tobacco' || c === 'tobacco_loose') ? 'tobacco' : 'goods';
 const SUGAR = ['سكر عادي', 'سكر وسط', 'سكر خفيف', 'بدون سكر'];
 const METHOD_NAME = { cash: 'كاش', cliq: 'كليك', credit: 'دين', split: 'مختلط', gift: 'هدية' };
@@ -421,7 +427,7 @@ function renderPOS() {
           <input id="q" type="search" placeholder="ابحث أو امسح باركود" value="${esc(S.q)}" autocomplete="off">
           <button data-act="camera" aria-label="مسح بالكاميرا">📷</button>
         </div>
-        <nav class="tabs">${CATEGORIES.map(c => `<button data-act="cat" data-cat="${c.id}" aria-pressed="${S.cat === c.id}">${c.name}</button>`).join('')}</nav>
+        <nav class="tabs">${tabsHTML()}</nav>
         <div class="grid" id="grid"></div>
       </section>
       <aside class="cart ${S.cartOpen ? 'open' : ''}" id="cart"></aside>
@@ -450,7 +456,13 @@ function renderTopbar() {
   drawCloud();
 }
 
+function tabsHTML() {
+  if (!allCats().some(c => c.id === S.cat)) S.cat = 'all'; // its section was removed
+  return allCats().map(c => `<button data-act="cat" data-cat="${c.id}" aria-pressed="${S.cat === c.id}">${esc(c.name)}</button>`).join('');
+}
 function renderGrid() {
+  const nav = $('.tabs'), tabs = tabsHTML();
+  if (nav && nav.dataset.key !== JSON.stringify(allCats())) { nav.dataset.key = JSON.stringify(allCats()); nav.innerHTML = tabs; }
   const q = S.q.trim().toLowerCase();
   let list = S.products.filter(visible);
   if (q) list = findItems(list, q, p => p.name, p => p.sku.toLowerCase() === q || p.barcode === q);
@@ -1207,7 +1219,9 @@ async function openPurchaseSheet(buf, after) {
   for (const l of d.lines) {
     const p = (l.barcode && S.products.find(x => x.barcode === l.barcode)) || S.products.find(x => norm(x.name) === norm(l.label));
     l.supply = l.cat ? norm(l.cat).startsWith(SUPPLY) : false;
-    l.category = l.supply ? 'hot' : CATEGORIES.find(c => c.id !== 'all' && norm(c.name) === norm(l.cat))?.id || 'other';
+    const sect = l.cat && !l.supply ? pickCats().find(c => norm(c.name) === norm(l.cat)) : null;
+    l.category = l.supply ? 'hot' : sect?.id || 'other';
+    l.catUnknown = Boolean(l.cat && !l.supply && !sect);
     if (p) { l.sku = p.sku; continue; }
     const like = findItems(S.products, l.label);
     if (like.length === 1) { l.sku = like[0].sku; l.check = true; }
@@ -1275,6 +1289,7 @@ function openPurchase(after, inv = null) {
   // What the file said about a line, and whether it needs a look before saving.
   const lineNote = l => {
     if (!l.product) return ['warn', 'مش معروف: لازم تختاره أو تزيده جديد'];
+    if (l.isNew && l.src.catUnknown) return ['warn', `صنف جديد · القسم "${esc(l.src.cat)}" مش موجود بالتطبيق، فبيدخل تحت أخرى`];
     if (l.isNew) return ['', `صنف جديد${l.product.price_fils != null ? ` · بيع ${fmt(l.product.price_fils)}` : ' · مواد مش للبيع'}. تأكد إنه مش مسجّل باسم ثاني`];
     if (l.src.check) return ['warn', `بالملف: ${esc(l.src.label)} (تأكد إنه نفسه)`];
     if (l.src.sellFils && l.product.price_fils != null && l.src.sellFils !== l.product.price_fils) return ['warn', `سعر البيع بالملف ${fmt(l.src.sellFils)} وبالتطبيق ${fmt(l.product.price_fils)}: سعر التطبيق ما رح يتغيّر`];
@@ -1374,7 +1389,7 @@ function purchaseLine(p, barcode = null) {
       <form id="lf">
         ${isNew ? `<label>الاسم</label><input name="name" required autocomplete="off" autofocus>
           <div class="seg" id="ltype"><button type="button" data-s="1" aria-pressed="true">صنف للبيع</button><button type="button" data-s="0">مواد للقهوة (مش للبيع)</button></div>
-          <label>التصنيف</label><select name="category">${CATEGORIES.filter(c => c.id !== 'all').map(c => `<option value="${c.id}">${c.name}</option>`).join('')}</select>
+          <label>التصنيف</label><select name="category">${catOptions()}</select>
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off">`
         : `<p class="muted">${p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}</p>`}
@@ -1768,7 +1783,7 @@ async function adminPerf(body, focus) {
 
       <h3>حسب القسم</h3>
       <table class="ptable"><tr><th>القسم</th><th>مبيعات</th><th>ربح</th><th>%</th></tr>
-        ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${CATEGORIES.find(x => x.id === c)?.name ?? (c === 'legacy_goods' ? 'بضاعة وقهوة (قبل السستم)' : c)}</td><td class="num">${fmt(v.rev)}</td>
+        ${[...cats.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([c, v]) => `<tr><td>${c === 'legacy_goods' ? 'بضاعة وقهوة (قبل السستم)' : esc(catName(c))}</td><td class="num">${fmt(v.rev)}</td>
           <td class="num ${tone(v.revKnown - v.cost)}">${fmt(v.revKnown - v.cost)}</td><td class="num ${tone(v.revKnown - v.cost)}">${pctFmt(v.revKnown - v.cost, v.revKnown)}</td></tr>`).join('')}</table>
 
       ${dayHTML}
@@ -1860,7 +1875,7 @@ const EVENT_NAME = {
   shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
   product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل',
-  legacy_import: '📥 أرقام الأيام الأولى', shop_settings: '⚙️ إعدادات المحل', user_add: 'حساب جديد', user_pin_change: 'تغيير رقم سري',
+  legacy_import: '📥 أرقام الأيام الأولى', shop_settings: '⚙️ إعدادات المحل', category_edit: '🗂️ تعديل قسم', category_move: '🗂️ نقل أصناف', user_add: 'حساب جديد', user_pin_change: 'تغيير رقم سري',
   user_rename: 'تغيير اسم', user_role: 'تغيير صلاحية', user_toggle: 'إيقاف/تفعيل حساب', customer_add: 'زبون دين جديد', customer_toggle: 'إيقاف/تفعيل زبون', owner_created: 'إنشاء المالك',
 };
 function eventText(e) {
@@ -1877,6 +1892,8 @@ function eventText(e) {
     case 'gift': return fmt(d.value ?? 0);
     case 'shift_open': return `فكة ${fmt(d.openingFils ?? 0)}`;
     case 'shift_close': return `المفروض ${fmt(d.expectedFils ?? 0)}، انعدّ ${fmt(d.countedFils ?? 0)}، الفرق ${fmt(d.diffFils ?? 0)}`;
+    case 'category_edit': return `${{ add: 'زاد', rename: 'غيّر اسم', remove: 'شال' }[d.what] ?? ''} ${d.before ? `${esc(d.before)} ← ` : ''}${esc(d.name)}`;
+    case 'category_move': return (d.items || []).map(i => `${nm(i.sku)}: ${esc(catName(i.from))} ← ${esc(catName(i.to))}`).join('، ');
     case 'restore_from_log': return `${(d.items || []).length} صنف`;
     default: return '';
   }
@@ -1901,7 +1918,7 @@ function openAdmin(tab = 'perf', focus) {
   const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
     <div class="seg" id="atabs">
       <button data-t="perf">📊 الأداء والربح</button><button data-t="stock">📦 المخزون</button><button data-t="log">📜 مين عمل شو</button>
-      <button data-t="users">الحسابات</button><button data-t="products">الأصناف والأسعار</button>
+      <button data-t="users">الحسابات</button><button data-t="products">الأصناف والأسعار</button><button data-t="cats">🗂️ الأقسام</button>
       <button data-t="shop">المحل</button><button data-t="customers">الدين</button><button data-t="cloud">☁️ الحفظ السحابي</button><button data-t="backup">نسخة احتياطية</button>
     </div><div id="abody"></div>`, m => {
     const body = m.querySelector('#abody');
@@ -1909,6 +1926,7 @@ function openAdmin(tab = 'perf', focus) {
       tab = t;
       m.querySelectorAll('[data-t]').forEach(b => b.setAttribute('aria-pressed', b.dataset.t === t));
       if (t === 'products') adminProducts(body);
+      if (t === 'cats') adminCats(body);
       if (t === 'users') adminUsers(body);
       if (t === 'shop') adminShop(body);
       if (t === 'customers') adminCustomers(body);
@@ -1922,6 +1940,87 @@ function openAdmin(tab = 'perf', focus) {
     show(tab);
   });
   return back;
+}
+
+/* ---------- sections: the shop adds its own and sorts items into them by hand ---------- */
+const CAT_IDEAS = ['علكة', 'شوكولاتة', 'تصبيرات'];
+async function saveCats(cats, ev, moves = []) {
+  const shop = { ...(await db.getMeta('shop', {})), cats }, now = nowISO();
+  const ops = [{ store: 'meta', value: { key: 'shop', value: shop } }, logEvent('category_edit', ev)];
+  await db.putMany([...ops, ...(await moveOps(moves, now))]);
+  await reload(); if (S.screen === 'pos') renderGrid();
+}
+// Only the section (and the tobacco / goods split that follows it) changes; name, price and barcode stay as they are.
+async function moveOps(moves, now) {
+  if (!moves.length) return [];
+  const fresh = new Map((await db.all('products')).map(p => [p.sku, p])), done = [], ops = [];
+  for (const { sku, to } of moves) {
+    const p = fresh.get(sku); if (!p || p.category === to) continue;
+    ops.push({ store: 'products', value: { ...p, category: to, department: DEPT_OF(to), updatedAt: now } }); done.push({ sku, from: p.category, to });
+  }
+  return done.length ? [...ops, logEvent('category_move', { items: done })] : [];
+}
+const sortable = () => S.products.filter(p => p.status !== 'supply');
+
+function adminCats(body) {
+  const clash = (name, id) => pickCats().concat({ id: 'all', name: 'الكل' }).find(c => c.id !== id && norm(c.name) === norm(name));
+  const add = async name => {
+    if (clash(name)) { toast('هالقسم موجود', true); return; }
+    const old = (SHOP.cats || []).find(c => c.removed && norm(c.name) === norm(name));
+    const cats = old ? SHOP.cats.map(c => (c === old ? { id: c.id, name } : c)) : [...(SHOP.cats || []), { id: `c_${uuid().slice(0, 8)}`, name }];
+    await saveCats(cats, { what: 'add', name }); draw(); toast(`انضاف قسم ${name}. اكبس عليه واختار أصنافه`);
+  };
+  const draw = () => {
+    const n = id => sortable().filter(p => p.category === id).length, ideas = CAT_IDEAS.filter(x => !clash(x));
+    body.innerHTML = `<p class="muted">اكبس على أي قسم عشان تختار شو الأصناف اللي فيه.</p>
+      <form id="cadd" class="row"><input name="cname" placeholder="اسم قسم جديد" maxlength="24" autocomplete="off"><button class="btn-primary" style="flex:none">+ زيد</button></form>
+      ${ideas.length ? `<div class="chips" style="margin-top:8px">${ideas.map(x => `<button type="button" class="chip" data-idea="${x}">+ ${x}</button>`).join('')}</div>` : ''}
+      <div class="list" id="clist" style="margin-top:10px">${pickCats().map(c => `<button class="item" style="text-align:start" data-c="${c.id}"><div class="row"><b>${esc(c.name)}</b><span class="muted" style="text-align:end">${n(c.id)} صنف</span></div></button>`).join('')}</div>`;
+    body.querySelector('#cadd').addEventListener('submit', e => { const v = e.target.cname.value.trim(); if (v) add(v); });
+    body.querySelectorAll('[data-idea]').forEach(b => { b.onclick = () => add(b.dataset.idea); });
+    body.querySelector('#clist').onclick = e => { const b = e.target.closest('[data-c]'); if (b) sortCat(b.dataset.c, clash, draw); };
+  };
+  draw();
+}
+
+function sortCat(id, clash, after) {
+  const own = ownCats().some(c => c.id === id), items = sortable();
+  const inside = new Set(items.filter(p => p.category === id).map(p => p.sku)), chosen = new Set(inside);
+  const back = openModal(`<h2>🗂️ ${esc(catName(id))} ${closeBtn}</h2>
+    ${own ? '<div class="row"><button type="button" id="c-ren">✏️ غيّر الاسم</button><button type="button" id="c-del" class="btn-bad">شيل القسم</button></div>' : ''}
+    <p class="muted">${id === 'other' ? 'علّم الأصناف اللي بدك ترجّعها لأخرى.' : 'علّم الأصناف اللي لازم تكون هون. اللي بتشيل عنه العلامة بيرجع لقسم أخرى.'}</p>
+    <input id="c-q" type="search" placeholder="ابحث بالعربي أو الإنجليزي" autocomplete="off">
+    <div class="list" id="c-items" style="margin-top:8px"></div>
+    <button class="btn-primary btn-big" id="c-save" style="position:sticky;bottom:0;margin-top:12px;width:100%"></button>`, m => {
+    const moves = () => [...[...chosen].filter(s => !inside.has(s)).map(sku => ({ sku, to: id })), ...[...inside].filter(s => !chosen.has(s)).map(sku => ({ sku, to: 'other' }))];
+    const label = () => { const n = moves().length; const b = m.querySelector('#c-save'); b.textContent = n ? `احفظ (${n} تغيير)` : 'ما في تغيير'; b.disabled = !n; };
+    const list = () => {
+      const q = m.querySelector('#c-q').value.trim(), l = q ? findItems(items, q) : [...items].sort((a, b) => inside.has(b.sku) - inside.has(a.sku) || (a.department === 'tobacco') - (b.department === 'tobacco'));
+      m.querySelector('#c-items').innerHTML = l.map(p => `<label class="item" style="display:flex;gap:10px;align-items:center;margin:0;color:inherit">
+        <input type="checkbox" data-s="${p.sku}" ${chosen.has(p.sku) ? 'checked' : ''} ${id === 'other' && inside.has(p.sku) ? 'disabled' : ''} style="width:22px;height:22px;min-height:0;flex:none">
+        <b style="flex:1">${esc(p.name)}</b><span class="muted" style="font-size:.8rem">${esc(catName(p.category))}</span></label>`).join('') || '<p class="muted">ما في أصناف</p>';
+    };
+    m.querySelector('#c-q').addEventListener('input', list);
+    m.querySelector('#c-items').addEventListener('change', e => { const s = e.target.dataset.s; if (e.target.checked) chosen.add(s); else chosen.delete(s); label(); });
+    m.querySelector('#c-save').onclick = async () => {
+      const mv = moves(), hits = c => mv.some(x => x.to === c || S.products.find(p => p.sku === x.sku)?.category === c);
+      const warn = [hits('hot') && 'قسم <b>ساخن</b>: تكلفة الكاسة وخيارات السكر بتنحسب بس للأصناف اللي فيه.', (hits('tobacco') || hits('tobacco_loose')) && 'قسم <b>دخان/فرط</b>: مبيعات الدخان بتنحسب لحال عن البضاعة، فالنقل بيغيّر وين بتنحسب المبيعات الجاية.'].filter(Boolean);
+      if (warn.length && !(await confirmModal('انتبه', warn.join('<br><br>'), 'كمّل النقل'))) return;
+      await db.putMany(await moveOps(mv, nowISO())); await reload(); if (S.screen === 'pos') renderGrid();
+      closeModal(back); after(); toast(`انتقل ${mv.length} صنف`);
+    };
+    m.querySelector('#c-ren')?.addEventListener('click', async () => {
+      const v = (await promptModal({ title: 'اسم القسم', label: 'الاسم الجديد', value: catName(id) }))?.trim(); if (!v || v === catName(id)) return;
+      if (clash(v, id)) { toast('في قسم بنفس الاسم', true); return; }
+      await saveCats(SHOP.cats.map(c => (c.id === id ? { ...c, name: v } : c)), { what: 'rename', before: catName(id), name: v }); closeModal(back); after();
+    });
+    m.querySelector('#c-del')?.addEventListener('click', async () => {
+      if (!(await confirmModal('شيل القسم', `${inside.size ? `${inside.size} صنف رح يرجعوا لقسم أخرى. ` : ''}الأصناف نفسها وأسعارها ما بتنمسح.`, 'شيل القسم', true))) return;
+      const moving = S.products.filter(p => p.category === id).map(p => ({ sku: p.sku, to: 'other' }));
+      await saveCats(SHOP.cats.map(c => (c.id === id ? { ...c, removed: true } : c)), { what: 'remove', name: catName(id) }, moving); closeModal(back); after();
+    });
+    list(); label();
+  });
 }
 
 function adminShop(body) {
@@ -2009,7 +2108,7 @@ function adminProducts(body) {
     body.querySelector('#alist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => `
       <button class="item" style="text-align:start" data-sku="${p.sku}">
         <div class="row"><b>${esc(p.name)}</b><span class="num" style="text-align:end">${p.price_fils != null ? fmt(p.price_fils) : 'متغير'}</span></div>
-        <div class="muted" style="font-size:.8rem">${p.sku} · ${CATEGORIES.find(c => c.id === p.category)?.name ?? p.category} · ${STATUS_NAME[p.status] ?? p.status}${p.barcode ? ` · <span class="num">${esc(p.barcode)}</span>` : ''}</div>
+        <div class="muted" style="font-size:.8rem">${p.sku} · ${esc(catName(p.category))} · ${STATUS_NAME[p.status] ?? p.status}${p.barcode ? ` · <span class="num">${esc(p.barcode)}</span>` : ''}</div>
       </button>`).join('');
   };
   body.querySelector('#aq').addEventListener('input', draw);
@@ -2030,7 +2129,7 @@ function editProduct(p, after) {
   const back = openModal(`<h2>${isNew ? 'صنف جديد' : esc(p.name)} ${closeBtn}</h2>
     <form id="pf">
       <label>الاسم</label><input name="name" value="${esc(p?.name)}" required autocomplete="off">
-      <label>التصنيف</label><select name="category">${CATEGORIES.filter(c => c.id !== 'all').map(c => `<option value="${c.id}" ${p?.category === c.id ? 'selected' : ''}>${c.name}</option>`).join('')}</select>
+      <label>التصنيف</label><select name="category">${catOptions(p?.category)}</select>
       ${p?.price_presets ? '<p class="muted">سعر متغير: 0.050 / 0.100 / هدية</p>' : `<label>السعر (دينار)</label><input name="price" inputmode="decimal" class="num" value="${p?.price_fils != null ? fmt(p.price_fils) : ''}" required autocomplete="off">`}
       <label>التكلفة للحبة (دينار، اختياري، بتشوفها إنت بس)</label><input name="cost" inputmode="decimal" class="num" value="${p?.cost_fils != null ? fmt(p.cost_fils) : ''}" placeholder="بتنحسب لحالها من المشتريات" autocomplete="off">
       <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="byw" ${p?.by_weight ? 'checked' : ''} style="width:auto"> بينباع بالوزن (السعر والتكلفة للكيلو)</label>
