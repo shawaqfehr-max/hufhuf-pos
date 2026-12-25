@@ -4,7 +4,8 @@
 import * as db from './db.js';
 import { SEED_PRODUCTS } from './seed.js';
 import * as sync from './sync.js';
-import { find as findItems } from './search.js';
+import { find as findItems, norm } from './search.js';
+import { readPurchase } from './xlsx.js';
 
 let SHOP = { name: 'هُفهف', cliq: '', footer: 'شكراً لزيارتكم' }; // owner can change these in Settings
 const brandName = () => esc(SHOP.name);
@@ -1193,7 +1194,35 @@ async function openInvoiceFile(text, after) {
     && d.lines.every(l => l.label && l.qty > 0 && Number.isInteger(l.totalFils) && l.totalFils > 0)
     && d.lines.reduce((a, l) => a + l.totalFils, 0) === d.totalFils;
   if (!ok) { toast('هاد مش ملف فاتورة صحيح', true); return; }
-  const old = (await db.all('purchases')).find(r => r.id === `inv-${d.no}`);
+  await openInvoice(d, after);
+}
+
+// The filled Excel template: find each item in the shop's list, then open the same screen for checking.
+async function openPurchaseSheet(buf, after) {
+  let d; try { d = await readPurchase(buf); } catch (e) { d = { errors: [/[\u0600-\u06FF]/.test(e.message) ? e.message : 'ما قدرت أقرا الملف'] }; }
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Amman' }).format(new Date());
+  if (!d.errors && d.date > today) d.errors = ['تاريخ الفاتورة بالمستقبل'];
+  if (d.errors) { openModal(`<h2>الملف بده تصليح ${closeBtn}</h2><p>ما دخل شي. صلّح هدول بالملف وارفعه كمان مرة:</p><ul>${d.errors.slice(0, 30).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`); return; }
+  const SUPPLY = norm('مواد');
+  for (const l of d.lines) {
+    const p = (l.barcode && S.products.find(x => x.barcode === l.barcode)) || S.products.find(x => norm(x.name) === norm(l.label));
+    l.supply = l.cat ? norm(l.cat).startsWith(SUPPLY) : false;
+    l.category = l.supply ? 'hot' : CATEGORIES.find(c => c.id !== 'all' && norm(c.name) === norm(l.cat))?.id || 'other';
+    if (p) { l.sku = p.sku; continue; }
+    const like = findItems(S.products, l.label);
+    if (like.length === 1) { l.sku = like[0].sku; l.check = true; }
+    else if (!like.length && (l.sellFils || l.supply) && !(l.barcode && d.lines.some(x => x !== l && x.barcode === l.barcode && x.label !== l.label))) l.create = true;
+  }
+  const stampDay = d.date || today;
+  await openInvoice({ ...d, fromSheet: true, no: d.no || `x${(await sha256(JSON.stringify([stampDay, d]))).slice(0, 16)}`, noNumber: !d.no,
+    at: stampDay === today ? nowISO() : `${stampDay}T12:00:00+03:00` }, after);
+}
+
+async function openInvoice(d, after) {
+  const same = (await db.all('purchases')).filter(r => r.id === `inv-${d.no}` || r.id.startsWith(`inv-${d.no}~`));
+  // Two suppliers can use the same number: it is the same invoice only if the supplier or the total also match.
+  const old = same.find(r => r.totalFils === d.totalFils || norm(r.supplier) === norm(d.supplier));
+  if (same.length && !old) d.idSuffix = `~${same.length + 1}`;
   if (old) { toast(old.voidedAt ? 'هاي الفاتورة دخلت قبل وانلغت' : `هاي الفاتورة مسجّلة من قبل (${old.userName})`, true); return; }
   openPurchase(after, d);
 }
@@ -1207,8 +1236,8 @@ function resolveLine(l) {
       <button type="button" class="btn-big" id="r-old" style="width:100%">موجود عندي: اختاره من القائمة</button>
       <form id="r-new"><h3>أو صنف جديد</h3>
         <label>الاسم</label><input name="pname" value="${esc(l.name || l.label)}" autocomplete="off">
-        <label>سعر البيع للحبة (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off">
-        <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" autocomplete="off">
+        <label>سعر البيع للحبة (دينار)</label><input name="price" inputmode="decimal" class="num" value="${l.sellFils ? fmt(l.sellFils) : ''}" autocomplete="off">
+        <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" value="${esc(l.barcode)}" autocomplete="off">
         <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px">زيده صنف جديد</button></form>`, m => {
       m.querySelector('#r-old').onclick = async () => { const p = await pickProduct(l.label); if (p) { picked = { product: p, isNew: false }; closeModal(back); } };
       const f = m.querySelector('#r-new');
@@ -1230,16 +1259,33 @@ function resolveLine(l) {
 }
 
 function openPurchase(after, inv = null) {
+  const made = new Map(); // new items of the file, one per name
   const lines = (inv?.lines || []).map(l => { // { sku, name, qty, totalFils, product (new or changed), isNew }
-    const p = l.sku && S.products.find(x => x.sku === l.sku);
-    return { sku: p?.sku, name: p?.name || l.label, qty: l.qty, totalFils: l.totalFils, product: p || null, isNew: false, src: l };
+    let p = l.sku && S.products.find(x => x.sku === l.sku), isNew = false;
+    if (l.create) {
+      p = made.get(norm(l.label)); isNew = true;
+      if (!p) {
+        p = { sku: nextSku(), name: l.label, category: l.category, department: DEPT_OF(l.category), price_fils: l.supply ? null : l.sellFils, barcode: l.barcode,
+          status: l.supply ? 'supply' : 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: nowISO() };
+        made.set(norm(l.label), p); S.products.push(p);
+      }
+    }
+    return { sku: p?.sku, name: p?.name || l.label, qty: l.qty, totalFils: l.totalFils, product: p || null, isNew, src: l };
   });
+  // What the file said about a line, and whether it needs a look before saving.
+  const lineNote = l => {
+    if (!l.product) return ['warn', 'مش معروف: لازم تختاره أو تزيده جديد'];
+    if (l.isNew) return ['', `صنف جديد${l.product.price_fils != null ? ` · بيع ${fmt(l.product.price_fils)}` : ' · مواد مش للبيع'}. تأكد إنه مش مسجّل باسم ثاني`];
+    if (l.src.check) return ['warn', `بالملف: ${esc(l.src.label)} (تأكد إنه نفسه)`];
+    if (l.src.sellFils && l.product.price_fils != null && l.src.sellFils !== l.product.price_fils) return ['warn', `سعر البيع بالملف ${fmt(l.src.sellFils)} وبالتطبيق ${fmt(l.product.price_fils)}: سعر التطبيق ما رح يتغيّر`];
+    return ['muted', `بالملف: ${esc(l.src.label)}`];
+  };
   const back = openModal(`<h2>🛒 شراء بضاعة أو مواد ${closeBtn}</h2>
     <label>من وين؟ (المورّد أو المحل، اختياري)</label><input id="sup" autocomplete="off">
     <div class="row" style="margin-top:10px;gap:6px">
       <button type="button" id="add-old">+ صنف مسجّل</button><button type="button" id="add-new">+ صنف جديد</button><button type="button" id="add-cam" style="flex:none">📷</button></div>
-    ${inv ? `<p class="muted">فاتورة رقم <b class="num">${esc(inv.no)}</b> · ${dtm(inv.at)}<br>راجع الأصناف، وبعدين احفظ. ما بينحفظ شي قبل ما تكبس حفظ.</p>`
-      : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 فاتورة جاهزة من ملف</button><input type="file" id="add-filef" accept=".json,application/json" hidden>'}
+    ${inv ? `<p class="muted">${inv.noNumber ? 'فاتورة بدون رقم' : `فاتورة رقم <b class="num">${esc(inv.no)}</b>`} · ${dtm(inv.at)}<br>راجع الأصناف، وبعدين احفظ. ما بينحفظ شي قبل ما تكبس حفظ.</p>`
+      : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 ارفع ملف مشتريات (إكسل)</button><input type="file" id="add-filef" accept=".xlsx,.json,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden><p style="margin:6px 0 0;font-size:.85rem"><a href="hufhuf-purchases-template.xlsx" download>⬇️ نزّل القالب الفاضي</a></p>'}
     <div class="list" id="plines" style="margin-top:8px"></div>
     <div class="kv" id="ptotal"></div>
     ${paidFromHTML()}
@@ -1251,7 +1297,7 @@ function openPurchase(after, inv = null) {
       m.querySelector('#plines').innerHTML = lines.length ? lines.map((l, i) => `
         <div class="item"><div class="row"><b>${esc(l.name)}${l.isNew ? ' <span class="badge">جديد</span>' : ''}</b>
           <span class="num" style="text-align:end">${fmt(l.totalFils)}</span></div>
-          ${l.src ? `<div class="row" style="font-size:.85rem"><span class="${l.product && !l.src.check ? 'muted' : 'warn'}">${l.product ? `بالفاتورة: ${esc(l.src.label)}${l.src.check ? ' (تأكد إنه نفسه)' : ''}` : 'مش معروف: لازم تختاره أو تزيده جديد'}</span>
+          ${l.src ? `<div class="row" style="font-size:.85rem"><span class="${lineNote(l)[0]}">${lineNote(l)[1]}</span>
             <button type="button" class="${l.product ? 'btn-ghost' : 'btn-primary'}" data-fix="${i}" style="flex:none">${l.product ? 'غيّر' : 'اختار'}</button></div>` : ''}
           <div class="row muted" style="font-size:.85rem"><span>${qtyFmt(l.qty)} × ${fmt(Math.round(l.totalFils / l.qty))}</span>
           <button type="button" class="btn-ghost" data-rm="${i}" style="flex:none">حذف</button></div></div>`).join('')
@@ -1264,7 +1310,8 @@ function openPurchase(after, inv = null) {
     m.querySelector('#add-filef')?.addEventListener('change', async e => {
       const file = e.target.files[0]; e.target.value = ''; if (!file) return;
       if (lines.length) { toast('احفظ أو احذف الأصناف اللي زدتها أول', true); return; }
-      const text = await file.text(); closeModal(back); await reload(); openInvoiceFile(text, after);
+      const buf = await file.arrayBuffer(); closeModal(back); await reload();
+      if (new Uint8Array(buf)[0] === 0x50) openPurchaseSheet(buf, after); else openInvoiceFile(new TextDecoder().decode(buf), after);
     });
     m.querySelector('#plines').addEventListener('click', async e => {
       const b = e.target.closest('[data-fix]'); if (!b) return;
@@ -1284,21 +1331,29 @@ function openPurchase(after, inv = null) {
       const open = lines.filter(l => !l.product).length;
       if (open) { warn.hidden = false; warn.textContent = `في ${open} صنف لسا مش معروف: اكبس "اختار" جنبه`; toast(warn.textContent, true); return; }
       const btn = m.querySelector('#psave'); if (btn.disabled) return; btn.disabled = true;
+      // The list may have changed from another phone meanwhile: keep its newest prices and barcodes, and give new items free numbers.
+      const fresh = new Map((await db.all('products')).map(p => [p.sku, p]));
+      const skuNo = k => parseInt(k.replace(/\D/g, ''), 10) || 0;
+      for (const p of new Set(lines.filter(l => l.isNew).map(l => l.product))) {
+        if (fresh.has(p.sku)) p.sku = `HF-${String(Math.max(...[...fresh.keys()].map(skuNo)) + 1).padStart(4, '0')}`;
+        fresh.set(p.sku, p);
+      }
+      for (const l of lines) l.sku = l.product.sku;
       const now = nowISO(), at = inv ? new Date(inv.at).toISOString() : now;
-      const rec = { id: inv ? `inv-${inv.no}` : uuid(), at, userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null, ...(inv ? { invoiceNo: inv.no, enteredAt: now } : {}),
+      const rec = { id: inv ? `inv-${inv.no}${inv.idSuffix || ''}` : uuid(), at, userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null, ...(inv ? { invoiceNo: inv.noNumber ? null : inv.no, enteredAt: now } : {}),
         supplier: m.querySelector('#sup').value.trim() || null, paidFrom: paid(), note: m.querySelector('#pnote').value.trim() || null,
         lines: lines.map(l => ({ sku: l.sku, name: l.name, qty: l.qty, totalFils: l.totalFils, unitFils: Math.round(l.totalFils / l.qty) })),
         totalFils: lines.reduce((a, l) => a + l.totalFils, 0) };
       const ops = [{ store: 'purchases', value: rec }];
       const touched = new Map();
       for (const l of lines) {
-        const base = touched.get(l.sku) || l.product;
+        const base = touched.get(l.sku) || { ...(fresh.get(l.sku) || l.product), ...(l.product.pack_size ? { pack_size: l.product.pack_size } : {}) };
         touched.set(l.sku, { ...base, cost_fils: Math.round(l.totalFils / l.qty), last_bought_at: at, updatedAt: now });
         ops.push({ store: 'stock_moves', value: { id: uuid(), at, sku: l.sku, qty: l.qty, kind: 'purchase', refId: rec.id, costFils: l.totalFils } });
       }
       for (const p of touched.values()) ops.push({ store: 'products', value: p });
       ops.push(logEvent('purchase', { id: rec.id, totalFils: rec.totalFils, paidFrom: rec.paidFrom, newSkus: lines.filter(l => l.isNew).map(l => l.sku) }));
-      for (const l of lines.filter(x => x.isNew)) ops.push(logEvent('product_add', { sku: l.sku, from: 'purchase', after: { name: l.product.name, price_fils: l.product.price_fils, barcode: l.product.barcode } }));
+      for (const l of lines.filter((x, i) => x.isNew && lines.findIndex(y => y.sku === x.sku) === i)) ops.push(logEvent('product_add', { sku: l.sku, from: 'purchase', after: { name: l.product.name, price_fils: l.product.price_fils, barcode: l.product.barcode } }));
       try { await db.putMany(ops); } catch { btn.disabled = false; warn.hidden = false; warn.textContent = 'ما انحفظت المشتريات. جرّب كمان مرة، وإذا ضلت سكّر التطبيق وافتحه'; toast(warn.textContent, true); return; }
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
