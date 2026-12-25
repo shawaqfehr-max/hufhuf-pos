@@ -1185,12 +1185,61 @@ function openExpense(after) {
   });
 }
 
-function openPurchase(after) {
-  const lines = [];      // { sku, name, qty, totalFils, product (new or changed), isNew }
+// A supplier invoice prepared as a file (type 'hufhuf-invoice'): it opens the purchase screen already filled,
+// to be checked and saved there. Its number is the record's id, so the same invoice can never be entered twice.
+async function openInvoiceFile(text, after) {
+  let d; try { d = JSON.parse(text); } catch { /* checked below */ }
+  const ok = d?.type === 'hufhuf-invoice' && d.no && !Number.isNaN(Date.parse(d.at)) && Array.isArray(d.lines) && d.lines.length
+    && d.lines.every(l => l.label && l.qty > 0 && Number.isInteger(l.totalFils) && l.totalFils > 0)
+    && d.lines.reduce((a, l) => a + l.totalFils, 0) === d.totalFils;
+  if (!ok) { toast('هاد مش ملف فاتورة صحيح', true); return; }
+  const old = (await db.all('purchases')).find(r => r.id === `inv-${d.no}`);
+  if (old) { toast(old.voidedAt ? 'هاي الفاتورة دخلت قبل وانلغت' : `هاي الفاتورة مسجّلة من قبل (${old.userName})`, true); return; }
+  openPurchase(after, d);
+}
+
+// An invoice line with no matching item yet: link it to an item that exists, or add it as new with its selling price.
+function resolveLine(l) {
+  return new Promise(resolve => {
+    let picked = null;
+    const back = openModal(`<h2>${esc(l.label)} ${closeBtn}</h2>
+      <p class="muted">تكلفة الحبة <b class="num">${fmt(Math.round(l.totalFils / l.qty))}</b> · الكمية ${qtyFmt(l.qty)}</p>
+      <button type="button" class="btn-big" id="r-old" style="width:100%">موجود عندي: اختاره من القائمة</button>
+      <form id="r-new"><h3>أو صنف جديد</h3>
+        <label>الاسم</label><input name="pname" value="${esc(l.name || l.label)}" autocomplete="off">
+        <label>سعر البيع للحبة (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off">
+        <label>الباركود (اختياري)</label><input name="barcode" data-scan-target class="num" autocomplete="off">
+        <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px">زيده صنف جديد</button></form>`, m => {
+      m.querySelector('#r-old').onclick = async () => { const p = await pickProduct(l.label); if (p) { picked = { product: p, isNew: false }; closeModal(back); } };
+      const f = m.querySelector('#r-new');
+      f.barcode.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+      f.addEventListener('submit', () => {
+        const warn = f.querySelector('.warn'), say = t => { warn.hidden = false; warn.textContent = t; };
+        const name = f.pname.value.trim(), price = parseJOD(f.price.value), code = f.barcode.value.trim() || null;
+        if (!name) return say('اكتب اسم الصنف');
+        if (!price) return say('اكتب سعر البيع، مثلاً 2.600');
+        const clash = code && S.products.find(x => x.barcode === code); if (clash) return say(`الباركود مربوط بـ ${clash.name}`);
+        const category = l.category || 'other';
+        const product = { sku: nextSku(), name, category, department: DEPT_OF(category), price_fils: price, barcode: code,
+          status: 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: nowISO() };
+        S.products.push(product); picked = { product, isNew: true }; closeModal(back);
+      });
+    });
+    back._onClose = () => resolve(picked);
+  });
+}
+
+function openPurchase(after, inv = null) {
+  const lines = (inv?.lines || []).map(l => { // { sku, name, qty, totalFils, product (new or changed), isNew }
+    const p = l.sku && S.products.find(x => x.sku === l.sku);
+    return { sku: p?.sku, name: p?.name || l.label, qty: l.qty, totalFils: l.totalFils, product: p || null, isNew: false, src: l };
+  });
   const back = openModal(`<h2>🛒 شراء بضاعة أو مواد ${closeBtn}</h2>
     <label>من وين؟ (المورّد أو المحل، اختياري)</label><input id="sup" autocomplete="off">
     <div class="row" style="margin-top:10px;gap:6px">
       <button type="button" id="add-old">+ صنف مسجّل</button><button type="button" id="add-new">+ صنف جديد</button><button type="button" id="add-cam" style="flex:none">📷</button></div>
+    ${inv ? `<p class="muted">فاتورة رقم <b class="num">${esc(inv.no)}</b> · ${dtm(inv.at)}<br>راجع الأصناف، وبعدين احفظ. ما بينحفظ شي قبل ما تكبس حفظ.</p>`
+      : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 فاتورة جاهزة من ملف</button><input type="file" id="add-filef" accept=".json,application/json" hidden>'}
     <div class="list" id="plines" style="margin-top:8px"></div>
     <div class="kv" id="ptotal"></div>
     ${paidFromHTML()}
@@ -1202,6 +1251,8 @@ function openPurchase(after) {
       m.querySelector('#plines').innerHTML = lines.length ? lines.map((l, i) => `
         <div class="item"><div class="row"><b>${esc(l.name)}${l.isNew ? ' <span class="badge">جديد</span>' : ''}</b>
           <span class="num" style="text-align:end">${fmt(l.totalFils)}</span></div>
+          ${l.src ? `<div class="row" style="font-size:.85rem"><span class="${l.product && !l.src.check ? 'muted' : 'warn'}">${l.product ? `بالفاتورة: ${esc(l.src.label)}${l.src.check ? ' (تأكد إنه نفسه)' : ''}` : 'مش معروف: لازم تختاره أو تزيده جديد'}</span>
+            <button type="button" class="${l.product ? 'btn-ghost' : 'btn-primary'}" data-fix="${i}" style="flex:none">${l.product ? 'غيّر' : 'اختار'}</button></div>` : ''}
           <div class="row muted" style="font-size:.85rem"><span>${qtyFmt(l.qty)} × ${fmt(Math.round(l.totalFils / l.qty))}</span>
           <button type="button" class="btn-ghost" data-rm="${i}" style="flex:none">حذف</button></div></div>`).join('')
         : '<p class="muted">زيد الأصناف اللي اشتريتها.</p>';
@@ -1209,6 +1260,17 @@ function openPurchase(after) {
       m.querySelector('#ptotal').innerHTML = lines.length ? `<span><b>المجموع</b></span><span class="num"><b>${fmt(total)}</b></span>` : '';
     };
     const push = l => { if (l) { lines.push(l); draw(); } };
+    m.querySelector('#add-file')?.addEventListener('click', () => m.querySelector('#add-filef').click());
+    m.querySelector('#add-filef')?.addEventListener('change', async e => {
+      const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+      if (lines.length) { toast('احفظ أو احذف الأصناف اللي زدتها أول', true); return; }
+      const text = await file.text(); closeModal(back); await reload(); openInvoiceFile(text, after);
+    });
+    m.querySelector('#plines').addEventListener('click', async e => {
+      const b = e.target.closest('[data-fix]'); if (!b) return;
+      const l = lines[+b.dataset.fix], r = await resolveLine(l.src); if (!r) return;
+      Object.assign(l, { product: r.product, isNew: r.isNew, sku: r.product.sku, name: r.product.name }); l.src = { ...l.src, check: false }; draw();
+    });
     m.querySelector('#plines').addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (b) { lines.splice(+b.dataset.rm, 1); draw(); } });
     m.querySelector('#add-old').onclick = async () => { const p = await pickProduct('شو اشتريت؟'); if (p) push(await purchaseLine(p)); };
     m.querySelector('#add-new').onclick = async () => push(await purchaseLine(null));
@@ -1217,10 +1279,13 @@ function openPurchase(after) {
       push(await purchaseLine(p || null, p ? null : code));
     });
     m.querySelector('#psave').onclick = async () => {
-      const warn = m.querySelector('.warn');
+      const warn = m.querySelector('p.warn');
       if (!lines.length) { warn.hidden = false; warn.textContent = 'زيد صنف واحد على الأقل'; return; }
-      const at = nowISO();
-      const rec = { id: uuid(), at, userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null,
+      const open = lines.filter(l => !l.product).length;
+      if (open) { warn.hidden = false; warn.textContent = `في ${open} صنف لسا مش معروف: اكبس "اختار" جنبه`; toast(warn.textContent, true); return; }
+      const btn = m.querySelector('#psave'); if (btn.disabled) return; btn.disabled = true;
+      const now = nowISO(), at = inv ? new Date(inv.at).toISOString() : now;
+      const rec = { id: inv ? `inv-${inv.no}` : uuid(), at, userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null, ...(inv ? { invoiceNo: inv.no, enteredAt: now } : {}),
         supplier: m.querySelector('#sup').value.trim() || null, paidFrom: paid(), note: m.querySelector('#pnote').value.trim() || null,
         lines: lines.map(l => ({ sku: l.sku, name: l.name, qty: l.qty, totalFils: l.totalFils, unitFils: Math.round(l.totalFils / l.qty) })),
         totalFils: lines.reduce((a, l) => a + l.totalFils, 0) };
@@ -1228,17 +1293,18 @@ function openPurchase(after) {
       const touched = new Map();
       for (const l of lines) {
         const base = touched.get(l.sku) || l.product;
-        touched.set(l.sku, { ...base, cost_fils: Math.round(l.totalFils / l.qty), last_bought_at: at, updatedAt: at });
+        touched.set(l.sku, { ...base, cost_fils: Math.round(l.totalFils / l.qty), last_bought_at: at, updatedAt: now });
         ops.push({ store: 'stock_moves', value: { id: uuid(), at, sku: l.sku, qty: l.qty, kind: 'purchase', refId: rec.id, costFils: l.totalFils } });
       }
       for (const p of touched.values()) ops.push({ store: 'products', value: p });
       ops.push(logEvent('purchase', { id: rec.id, totalFils: rec.totalFils, paidFrom: rec.paidFrom, newSkus: lines.filter(l => l.isNew).map(l => l.sku) }));
       for (const l of lines.filter(x => x.isNew)) ops.push(logEvent('product_add', { sku: l.sku, from: 'purchase', after: { name: l.product.name, price_fils: l.product.price_fils, barcode: l.product.barcode } }));
-      await db.putMany(ops);
+      try { await db.putMany(ops); } catch { btn.disabled = false; warn.hidden = false; warn.textContent = 'ما انحفظت المشتريات. جرّب كمان مرة، وإذا ضلت سكّر التطبيق وافتحه'; toast(warn.textContent, true); return; }
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
       toast(`انحفظت المشتريات ${fmt(rec.totalFils)}`);
     };
+    if (inv) { m.querySelector('#sup').value = inv.supplier || ''; m.querySelector('#pnote').value = inv.note || ''; }
     draw();
   });
   back._onClose = async () => { await reload(); if (S.screen === 'pos') renderGrid(); }; // drops new items of an unsaved purchase
