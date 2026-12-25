@@ -89,6 +89,7 @@ h1, h2, h3 { margin: 0 0 8px; }
 .line .lmeta { font-size: .85rem; color: var(--muted); }
 .line .qty { display: flex; gap: 6px; align-items: center; }
 .line .qty button { min-height: 38px; min-width: 38px; padding: 0; font-size: 1.2rem; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
 .line .chips { grid-column: 1 / -1; display: flex; gap: 6px; flex-wrap: wrap; }
 .chip { min-height: 32px; padding: 0 10px; border-radius: 999px; font-size: .85rem; }
 .chip[aria-pressed="true"] { background: var(--accent); color: #fff; border-color: var(--accent); }
@@ -160,3 +161,6 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 .ptable th { color: var(--muted); font-weight: 600; }
 .up { color: var(--good); } .down { color: var(--bad); }
 .sdet { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); }
+
+#upd { position: fixed; inset-inline: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 5; background: var(--bean); color: #fff; min-height: 48px; }
+.scan-wrap[hidden] { display: none; }

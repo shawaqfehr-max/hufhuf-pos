@@ -61,13 +61,17 @@ function open() {
 // Phones (iPhone above all) close the storage connection while the app sleeps in the background.
 // Every read or write then fails until it is opened again, so: reopen and do it once more.
 // Repeating is safe: a transaction is all or nothing, and records are written by their id.
-const LOST = ['InvalidStateError', 'UnknownError', 'AbortError'];
+const LOST = ['InvalidStateError', 'UnknownError', 'AbortError', 'StorageTimeout'];
+// After sleep a request can also hang without ever answering: give up on it, so the screen never waits forever.
+const within = (ms, p) => { let t; return Promise.race([p, new Promise((_, no) => { t = setTimeout(() => no(Object.assign(new Error('storage did not answer'), { name: 'StorageTimeout' })), ms); })]).finally(() => clearTimeout(t)); };
+export const wait = { first: 8000, again: 20000 };
 async function alive(work) {
-  try { return await work(await open()); } catch (e) {
+  const run = async () => work(await open());
+  try { return await within(wait.first, run()); } catch (e) {
     if (e && !LOST.includes(e.name)) throw e; // a dropped transaction can also carry no error at all
     dbPromise?.then(d => d.close()).catch(() => {});
     dbPromise = null;
-    return work(await open());
+    return within(wait.again, run());
   }
 }
 
