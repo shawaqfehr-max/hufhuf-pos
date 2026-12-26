@@ -5,7 +5,7 @@ import * as db from './db.js';
 import { SEED_PRODUCTS } from './seed.js';
 import * as sync from './sync.js';
 import { find as findItems, norm } from './search.js';
-import { readPurchase } from './xlsx.js';
+import { readPurchase, writeSheet } from './xlsx.js';
 
 let SHOP = { name: 'هُفهف', cliq: '', footer: 'شكراً لزيارتكم' }; // owner can change these in Settings
 const brandName = () => esc(SHOP.name);
@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 28; // same number as VERSION in sw.js
+const APP_V = 29; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -105,7 +105,7 @@ function toast(msg, bad = false) {
 function logEvent(type, data = {}) {
   return {
     store: 'events',
-    value: { id: uuid(), at: nowISO(), type, shiftId: S.shift?.id ?? null, userId: S.user?.id ?? null, userName: S.user?.name ?? null, data },
+    value: { id: uuid(), at: nowISO(), type, shiftId: S.shift?.id ?? null, userId: S.user?.id ?? null, userName: who(), data },
   };
 }
 
@@ -215,22 +215,8 @@ async function checkPin(user, pin) {
   return user && user.active && (await hashPin(user.salt, pin)) === user.pinHash;
 }
 
-// Resolves with the approving owner, or null. Skips the prompt when the owner is the one logged in.
-function requireOwner(reason) {
-  if (S.user?.role === 'owner') return Promise.resolve(S.user);
-  return new Promise(resolve => {
-    let approved = null;
-    const back = openModal(`<h2>رقم المالك ${closeBtn}</h2><p class="muted">${esc(reason)}</p>${keypadHTML('موافقة')}`, m => {
-      bindKeypad(m, async (pin, reset) => {
-        for (const u of S.users.filter(u => u.role === 'owner')) {
-          if (await checkPin(u, pin)) { approved = u; closeModal(back); return; }
-        }
-        reset(); toast('الرقم غلط', true);
-      });
-    });
-    back._onClose = () => resolve(approved);
-  });
-}
+// Every account may do the daily work (Radwan, 2026-12-26). The record keeps who did it.
+const approver = () => ({ id: S.user.id, name: who() });
 
 /* ---------- boot ---------- */
 async function reload() {
@@ -307,7 +293,7 @@ async function onCloudChanges() {
   if (S.user) S.user = S.users.find(u => u.id === S.user.id) || S.user;
   if (S.screen === 'setup' && S.users.length) renderLogin();
   else if (S.screen === 'login') renderLogin();
-  else if (S.screen === 'pos') { renderTopbar(); renderGrid(); }
+  else if (S.screen === 'pos') { renderTopbar(); renderGrid(); checkAlerts().catch(() => {}); refreshBoard(); }
 }
 function drawCloud() {
   const el = $('#cloud-ind'); if (!el) return;
@@ -350,7 +336,7 @@ function renderSetup() {
   $('#app').innerHTML = `<div class="center"><form class="card" id="setup">
     <div class="brand">${brandName()}<small>تجهيز أول مرة</small></div>
     ${storageWarningHTML()}
-    <p class="muted">بنعمل حساب المالك. الرقم السري بيلزم للخصومات وتعديل الأسعار والمخزون والبيع بالدين.</p>
+    <p class="muted">بنعمل حساب المالك. المالك بس بيشوف الكلفة والأرباح والحسابات.</p>
     <label>اسم المالك</label><input name="name" required autocomplete="off">
     <label>الرقم السري (4 أرقام أو أكثر)</label><input name="pin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
     <label>أعد الرقم السري</label><input name="pin2" type="password" inputmode="numeric" pattern="[0-9]{4,8}" required>
@@ -382,7 +368,7 @@ function renderSetup() {
 /* ---------- login ---------- */
 // The person picks their name, then types their PIN. Nothing is pre-selected.
 function renderLogin() {
-  S.screen = 'login'; S.user = null;
+  S.screen = 'login'; S.user = null; S.person = null; S.helping = null; toldIds = null;
   const users = S.users.filter(u => u.active);
   let sel = null;
   const shiftNote = S.shift ? `<p class="muted">في شفت مفتوح من ${tm(S.shift.openedAt)}</p>` : '';
@@ -404,49 +390,75 @@ function renderLogin() {
     const u = S.users.find(x => x.id === sel);
     if (!u) { toast('اختار اسمك أول', true); return; }
     if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }
-    S.user = u; sync.setWho(u.name);
+    S.user = u; S.person = null;
+    // The shared account: is this the same person whose shift is still open?
+    if (u.askName && S.shift?.userId === u.id && (await chooseModal(`في شفت مفتوح باسم ${S.shift.userName}`, [['me', `أنا ${S.shift.userName}`], ['other', 'أنا شخص ثاني']])) === 'me') S.person = S.shift.userName;
+    sync.setWho(who());
     await db.putMany([logEvent('login')]);
-    renderPOS();
+    S.unseen = 0; S.tasks = 0;
+    renderPOS(); checkAlerts(true).catch(() => {}); refreshBoard();
   }, false);
 }
 
 /* ---------- open shift: a button after login, not forced ---------- */
-async function openShiftModal() {
-  if (S.shift) { openShift(); return; }
+// take: the open shift belongs to someone else, and this person takes the drawer over. Its count closes the old shift too.
+async function openShiftModal(take = false) {
+  if (S.shift && !take) { openShift(); return; }
+  const old = take ? S.shift : null;
   const shifts = (await db.all('shifts')).filter(s => s.closedAt).sort((a, b) => b.closedAt.localeCompare(a.closedAt));
   const last = shifts[0];
   return new Promise(resolve => {
     let opened = false;
-    const back = openModal(`<h2>فتح شفت ${closeBtn}</h2>
+    const back = openModal(`<h2>${old ? 'استلام الشفت' : 'فتح شفت'} ${closeBtn}</h2>
       ${sync.account() ? '' : `<p class="alert">⚠️ هالجهاز مش مربوط بالسحابة، فالبيع رح يضل عليه بس وما بيوصل للمالك. الربط مرة وحدة للجهاز: افتح رابط الموظفين اللي بعته المالك (أو الإعدادات ← ☁️ الحفظ السحابي)، وبعدها كل شي بيترفع لحاله مع كل بيعة.</p>`}
       <form id="open">
-        <label>كم في الدرج هلأ؟ (فكة البداية)</label>
-        <input name="float" inputmode="decimal" class="num" placeholder="0.000" autofocus autocomplete="off">
-        ${last ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
+        ${S.user.askName ? '<label>شو اسمك؟</label><input name="person" autocomplete="off" autofocus>' : ''}
+        <label>${old ? `عدّ الدرج: كم فيه هلأ؟ (بيسكّر شفت ${esc(old.userName)} وبيفتح شفتك بنفس الرقم)` : 'كم في الدرج هلأ؟ (فكة البداية)'}</label>
+        <input name="float" inputmode="decimal" class="num" placeholder="0.000" ${S.user.askName ? '' : 'autofocus'} autocomplete="off">
+        ${last && !old ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
         <p class="warn" hidden></p>
-        <button class="btn-primary btn-big" style="margin-top:14px">افتح الشفت</button>
+        <button class="btn-primary btn-big" style="margin-top:14px">${old ? 'استلم الشفت' : 'افتح الشفت'}</button>
       </form>`, m => {
       m.querySelector('#open').addEventListener('submit', async e => {
         e.preventDefault();
-        const v = e.target.float.value.trim();
+        const say = t => { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = t; };
+        const btn = e.target.querySelector('.btn-primary'); if (btn.disabled) return;
+        const v = e.target.float.value.trim(), person = e.target.person?.value.trim().replace(/\s+/g, ' ');
+        if (S.user.askName && !person) return say('اكتب اسمك، عشان الشفت ينحسب باسمك');
+        if (old && v === '') return say('عدّ الدرج واكتب الرقم');
         const f = v === '' ? 0 : parseJOD(v);
-        if (f === null) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = 'اكتب المبلغ بالدينار، مثلاً 20 أو 15.500'; return; }
-        const shift = { id: uuid(), userId: S.user.id, userName: S.user.name, openedAt: nowISO(), openingFils: f, closedAt: null };
+        if (f === null) return say('اكتب المبلغ بالدينار، مثلاً 20 أو 15.500');
+        btn.disabled = true;
+        const ops = [], t = old && await shiftTotals(old);
+        if (S.user.askName) S.person = person;
+        if (old) {
+          const closed = { ...old, closedAt: nowISO(), closedById: S.user.id, closedByName: who(), countedFils: f, expectedFils: t.expectedCash, diffFils: f - t.expectedCash, note: `استلم الشفت ${who()}`, totals: t };
+          ops.push({ store: 'shifts', value: closed }, closeEvent(closed));
+        }
+        const shift = { id: uuid(), userId: S.user.id, userName: who(), openedAt: nowISO(), openingFils: f, closedAt: null };
         S.shift = shift;
-        await db.putMany([{ store: 'shifts', value: shift }, logEvent('shift_open', { openingFils: f })]);
-        opened = true;
+        ops.push({ store: 'shifts', value: shift }, logEvent('shift_open', { openingFils: f }));
+        await db.putMany(ops);
+        sync.setWho(who()); opened = true;
         closeModal(back);
         renderTopbar();
-        toast('انفتح الشفت');
+        toast(old ? 'استلمت الشفت' : 'انفتح الشفت');
       });
     });
     back._onClose = () => resolve(opened);
   });
 }
+const closeEvent = s => logEvent('shift_close', { shift: s.id, person: s.userName, netFils: s.totals.total, expectedFils: s.expectedFils, countedFils: s.countedFils, diffFils: s.diffFils });
 // Selling, collecting debts and invoices need an open shift; offer to open one.
+// In someone else's shift: either help inside it, or take the drawer over.
 async function needShift() {
-  if (S.shift) return true;
-  return (await openShiftModal()) === true;
+  if (!S.shift) return (await openShiftModal()) === true;
+  if (boss() || ownShift(S.shift) || S.helping === S.shift.id) return true;
+  const how = await chooseModal(`الشفت المفتوح باسم ${S.shift.userName}`, [['take', 'بستلم الشفت منه'], ['help', 'بساعده بنفس الشفت']]);
+  if (how === 'take') return (await openShiftModal(true)) === true;
+  if (how !== 'help') return false;
+  if (S.user.askName && !S.person) { const n = await promptModal({ title: 'شو اسمك؟', label: 'فواتيرك بتنسجل باسمك' }); if (!n) return false; S.person = n; }
+  S.helping = S.shift.id; renderTopbar(); return true;
 }
 
 /* ---------- POS ---------- */
@@ -456,7 +468,7 @@ const cartTotal = () => S.cart.reduce((t, l) => t + l.qty * l.unitFils, 0);
 function renderPOS() {
   S.screen = 'pos';
   $('#app').innerHTML = `<div class="pos">
-    <header class="topbar" id="topbar"></header>
+    <header class="topbar" id="topbar"></header><nav class="strip" id="strip"></nav>
     <div class="main">
       <section class="catalog">
         <div class="searchbar">
@@ -470,7 +482,7 @@ function renderPOS() {
     </div>
   </div>`;
   $('#q').addEventListener('input', e => { S.q = e.target.value; renderGrid(); });
-  renderTopbar();
+  renderTopbar(); renderStrip();
   renderGrid();
   renderCart();
 }
@@ -480,12 +492,12 @@ function renderTopbar() {
   bar.innerHTML = `
     <span class="brand" style="color:#fff;font-size:1.3rem">${brandName()}</span>
     <span class="net ${navigator.onLine ? '' : 'off'}" title="${navigator.onLine ? 'متصل' : 'بدون إنترنت، البيع شغال'}"></span>
-    <span class="who">${esc(S.user.name)}<br>${S.shift ? `شفت من ${tm(S.shift.openedAt)}` : 'ما في شفت مفتوح'}</span>
+    <span class="who">${esc(who())}<br>${S.shift ? `شفت ${S.shift.userName === who() ? '' : esc(S.shift.userName) + ' '}من ${tm(S.shift.openedAt)}` : 'ما في شفت مفتوح'}</span>
     <span class="cloud" id="cloud-ind" hidden></span>
     <span class="spacer"></span>
     ${S.shift ? `<button data-act="sales">الفواتير</button><button data-act="shift">الشفت</button>`
       : '<button data-act="openShift" class="btn-primary">فتح شفت</button>'}
-    ${S.user.role === 'owner' ? `<button data-act="coffee" title="أداء القهوة">☕<span class="lbl">القهوة</span></button>` : ''}
+    ${boss() ? `<button data-act="coffee" title="أداء القهوة">☕<span class="lbl">القهوة</span></button>` : ''}
     <button data-act="money" title="مشتريات ومصاريف">💸<span class="lbl">مصاريف</span></button>
     <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
     <button data-act="lock" class="logout" aria-label="تسجيل خروج" title="تسجيل خروج">${ICON_LOGOUT}<span class="lbl">خروج</span></button>`;
@@ -579,8 +591,7 @@ const actions = {
   note: el => { const l = S.cart.find(x => x.key === el.dataset.key); l.note = l.note === el.dataset.note ? null : el.dataset.note; renderCart(); },
   price: async el => {
     const l = S.cart.find(x => x.key === el.dataset.key);
-    const owner = await requireOwner(`تعديل سعر ${l.name}`);
-    if (!owner) return;
+    const owner = approver();
     const f = await promptModal({ title: `سعر ${l.name}`, label: `السعر الأصلي ${fmt(l.listFils)} د.أ. السعر الجديد للحبة:`, kind: 'money', value: fmt(l.unitFils) });
     if (f === null) return;
     l.unitFils = f; l.overriddenBy = { id: owner.id, name: owner.name };
@@ -593,8 +604,9 @@ const actions = {
   shift: () => openShift(),
   openShift: () => openShiftModal(),
   money: () => openMoney(),
-  coffee: async () => { if (await requireOwner('أداء القهوة')) openAdmin('perf', 'coffee'); },
-  admin: async () => { if (await requireOwner('دخول الإعدادات')) openAdmin(); },
+  coffee: () => { if (boss()) openAdmin('perf', 'coffee'); },
+  admin: () => openAdmin(),
+  tasks: () => openAdmin('tasks'), count: () => openAdmin('stock'), shifts: () => openAdmin('shifts'), alerts: () => { if (boss()) openAdmin('alerts'); },
   lock: () => { S.cart = []; renderLogin(); },
   camera: () => openScanner(code => handleScan(code)),
 };
@@ -652,10 +664,9 @@ function handleScan(raw) {
   }
   const back = openModal(`<h2>باركود جديد ${closeBtn}</h2>
     <p>الباركود <b class="num">${esc(code)}</b> مش مربوط بأي صنف.</p>
-    <button class="btn-primary btn-big" data-link>اربطه بصنف (رقم المالك)</button>`, m => {
+    <button class="btn-primary btn-big" data-link>اربطه بصنف</button>`, m => {
     m.querySelector('[data-link]').onclick = async () => {
       closeModal(back);
-      if (!(await requireOwner('ربط باركود بصنف'))) return;
       const p2 = await pickProduct('اختار الصنف لهذا الباركود');
       if (!p2) return;
       const now = (await db.get('products', p2.sku)) || p2, updated = { ...withCode(now, code), updatedAt: nowISO() };
@@ -851,7 +862,7 @@ function openPayment() {
       } else if (method === 'credit') {
         const list = S.customers.filter(c => c.active);
         body.innerHTML = list.length ? `<label>على حساب مين؟</label><select id="cust"><option value="">اختار</option>${list.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select><p class="muted" id="cinfo"></p>`
-          : '<p class="warn">ما في أشخاص معتمدين للدين. المالك بيضيفهم من الإدارة.</p>';
+          : '<p class="warn">ما في أشخاص معتمدين للدين. ضيفهم من ⚙️ ← الدين.</p>';
         ok.disabled = true;
         const sel = body.querySelector('#cust');
         sel?.addEventListener('change', async () => {
@@ -888,8 +899,7 @@ function openPayment() {
         payments = [{ method: 'cash', fils: c }, { method: 'cliq', fils: total - c }];
       } else if (method === 'credit') {
         customerId = body.querySelector('#cust').value;
-        const owner = await requireOwner('بيع بالدين');
-        if (!owner) return;
+        const owner = approver();
         approvedBy = { id: owner.id, name: owner.name };
         payments = [{ method: 'credit', fils: total }];
       } else if (method === 'gift') note = body.querySelector('#gnote').value.trim() || null;
@@ -915,7 +925,7 @@ async function saveSale({ kind, method, payments, tendered, change, customerId, 
   if (kind === 'sale' && sum !== total) throw new Error('payments do not match total');
   const customer = customerId ? S.customers.find(c => c.id === customerId) : null;
   const sale = {
-    id: uuid(), no: await nextSaleNo(), shiftId: S.shift.id, userId: S.user.id, userName: S.user.name, at: nowISO(),
+    id: uuid(), no: await nextSaleNo(), shiftId: S.shift.id, userId: S.user.id, userName: who(), at: nowISO(),
     kind, method, lines, totalFils: total, deptFils: dept, payments, tenderedFils: tendered, changeFils: change,
     customerId, customerName: customer?.name ?? null, approvedBy, note,
   };
@@ -975,8 +985,9 @@ function showDone(sale) {
 
 /* ---------- sales list + void ---------- */
 async function openSales() {
-  const [sales, voids] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id)]);
+  let [sales, voids] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id)]);
   const voided = new Map(voids.map(v => [v.saleId, v]));
+  if (!seesShift(S.shift)) sales = sales.filter(byMe); // helping in someone else's shift: own invoices only
   sales.sort((a, b) => b.at.localeCompare(a.at));
   const back = openModal(`<h2>فواتير الشفت ${closeBtn}</h2>
     <div class="list">${sales.length ? sales.map(s => {
@@ -997,7 +1008,7 @@ async function openSales() {
       const sale = sales.find(s => s.id === vb.dataset.void);
       const reason = await promptModal({ title: `إلغاء الفاتورة #${sale.no}`, label: 'ليش بدك تلغيها؟', okText: 'إلغاء الفاتورة' });
       if (!reason) return;
-      const v = { id: uuid(), saleId: sale.id, shiftId: sale.shiftId, at: nowISO(), userId: S.user.id, userName: S.user.name, reason };
+      const v = { id: uuid(), saleId: sale.id, shiftId: sale.shiftId, at: nowISO(), userId: S.user.id, userName: who(), reason };
       const writes = [{ store: 'voids', value: v }, logEvent('void', { saleId: sale.id, no: sale.no, totalFils: sale.totalFils, reason })];
       for (const l of sale.lines) {
         writes.push({ store: 'stock_moves', value: { id: uuid(), at: v.at, sku: l.sku, qty: l.weightKg ? l.weightKg * l.qty : l.qty, reason: 'void', refId: v.id } });
@@ -1021,7 +1032,7 @@ async function shiftTotals(shift) {
   for (const s of sales) {
     if (voided.has(s.id)) { t.voidCount++; t.voidValue += s.totalFils; continue; }
     if (s.kind === 'gift') { t.giftCount++; t.giftValue += s.lines.reduce((a, l) => a + l.qty * l.listFils, 0); continue; }
-    t.count++; t.total += s.totalFils; t.tobacco += s.deptFils.tobacco; t.goods += s.deptFils.goods;
+    t.count++; t.total += s.totalFils; t.tobacco += s.deptFils?.tobacco || 0; t.goods += s.deptFils?.goods || 0;
     for (const p of s.payments) t[p.method] += p.fils;
   }
   for (const c of cols) { if (c.method === 'cash') t.colCash += c.fils; else t.colCliq += c.fils; }
@@ -1056,6 +1067,7 @@ function totalsHTML(shift, t) {
 }
 
 async function openShift() {
+  if (!seesShift(S.shift)) { S.helping = null; await needShift(); return; }
   const t = await shiftTotals(S.shift);
   const back = openModal(`<h2>الشفت ${closeBtn}</h2>${totalsHTML(S.shift, t)}
     <button class="btn-dark btn-big" id="close-shift">إغلاق الشفت وعدّ الدرج</button>`, m => {
@@ -1065,11 +1077,13 @@ async function openShift() {
 
 function closeShiftFlow(t) {
   const back = openModal(`<h2>إغلاق الشفت ${closeBtn}</h2>
+    <button class="btn-big" id="cnt" style="margin-bottom:10px">📦 اعمل جرد البضاعة أول</button>
     <div class="kv"><span>المفروض بالدرج</span><span class="num"><b>${fmt(t.expectedCash)}</b></span></div>
     <label>كم عدّيت بالدرج؟</label><input id="counted" inputmode="decimal" class="num" autofocus autocomplete="off">
     <div class="change" id="diff"></div>
     <label>ملاحظة (اختياري)</label><input id="cnote" autocomplete="off">
     <button class="btn-dark btn-big" id="do-close" disabled style="margin-top:12px">إغلاق الشفت</button>`, m => {
+    m.querySelector('#cnt').onclick = () => { closeModal(back); openAdmin('stock'); };
     const inp = m.querySelector('#counted'), btn = m.querySelector('#do-close'), diffEl = m.querySelector('#diff');
     inp.addEventListener('input', () => {
       const f = parseJOD(inp.value);
@@ -1079,13 +1093,14 @@ function closeShiftFlow(t) {
       btn.disabled = false;
     });
     btn.onclick = async () => {
-      const counted = parseJOD(inp.value);
+      if (btn.disabled) return; btn.disabled = true;
+      const counted = parseJOD(inp.value); t = await shiftTotals(S.shift); // sales from another phone may have arrived meanwhile
       const closed = {
-        ...S.shift, closedAt: nowISO(), closedById: S.user.id, closedByName: S.user.name,
+        ...S.shift, closedAt: nowISO(), closedById: S.user.id, closedByName: who(),
         countedFils: counted, expectedFils: t.expectedCash, diffFils: counted - t.expectedCash,
         note: m.querySelector('#cnote').value.trim() || null, totals: t,
       };
-      await db.putMany([{ store: 'shifts', value: closed }, logEvent('shift_close', { expectedFils: t.expectedCash, countedFils: counted, diffFils: closed.diffFils })]);
+      await db.putMany([{ store: 'shifts', value: closed }, closeEvent(closed)]);
       closeModal(back);
       S.shift = null; S.cart = [];
       showClosed(closed);
@@ -1161,14 +1176,14 @@ function parseQty(v) {
   return s && Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function paidFromHTML() {
+function paidFromHTML(outside = !S.shift) {
   return `<label>من وين انْدفع؟</label><div class="seg" id="paid">
-    <button type="button" data-p="drawer" ${S.shift ? 'aria-pressed="true"' : 'disabled'}>من درج الشفت</button>
-    <button type="button" data-p="outside" aria-pressed="${!S.shift}">من برّا الدرج (جيبي / كليك)</button></div>
+    <button type="button" data-p="drawer" ${S.shift ? `aria-pressed="${!outside}"` : 'disabled'}>من درج الشفت</button>
+    <button type="button" data-p="outside" aria-pressed="${outside}">من برّا الدرج (جيبي / كليك)</button></div>
     ${S.shift ? '' : '<p class="muted" style="font-size:.85rem">ما في شفت مفتوح، فبينحسب من برّا الدرج.</p>'}`;
 }
-function bindPaid(m) {
-  let v = S.shift ? 'drawer' : 'outside';
+function bindPaid(m, outside = !S.shift) {
+  let v = outside ? 'outside' : 'drawer';
   m.querySelector('#paid').addEventListener('click', e => {
     const b = e.target.closest('[data-p]'); if (!b || b.disabled) return;
     v = b.dataset.p; m.querySelectorAll('#paid [data-p]').forEach(x => x.setAttribute('aria-pressed', x === b));
@@ -1178,7 +1193,8 @@ function bindPaid(m) {
 
 async function moneyRecords() {
   const [buys, exps] = await Promise.all([db.all('purchases'), db.all('expenses')]);
-  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' }))]
+  const mine = boss() ? null : await ownShiftIds();
+  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' }))].filter(r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || r.shiftId === S.shift?.id)))
     .sort((a, b) => b.at.localeCompare(a.at));
 }
 
@@ -1192,8 +1208,8 @@ function openMoney() {
       const month = new Date().toISOString().slice(0, 7);
       const live = rows.filter(r => !r.voidedAt && r.at.startsWith(month));
       const sum = type => live.filter(r => r._type === type).reduce((a, r) => a + (r.totalFils ?? r.amountFils), 0);
-      m.querySelector('#msum').innerHTML = `<span>مشتريات هالشهر</span><span class="num">${fmt(sum('buy'))}</span>
-        <span>مصاريف هالشهر</span><span class="num">${fmt(sum('exp'))}</span>`;
+      m.querySelector('#msum').innerHTML = `<span>مشتريات${boss() ? '' : 'ي'} هالشهر</span><span class="num">${fmt(sum('buy'))}</span>
+        <span>${boss() ? 'مصاريف' : 'مصاريفي'} هالشهر</span><span class="num">${fmt(sum('exp'))}</span>`;
       m.querySelector('#mlist').innerHTML = rows.length ? rows.slice(0, 40).map(r => `
         <button class="item" style="text-align:start${r.voidedAt ? ';opacity:.5' : ''}" data-id="${r.id}" data-type="${r._type}">
           <div class="row"><b>${r._type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : '🧾 ' + esc(r.kindName)}</b>
@@ -1220,14 +1236,17 @@ async function moneyDetail(type, id, after) {
     : `<div class="kv"><span>النوع</span><span>${esc(r.kindName)}</span><span><b>المبلغ</b></span><span class="num"><b>${fmt(r.amountFils)}</b></span></div>`;
   const back = openModal(`<h2>${type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : '🧾 ' + esc(r.kindName)} ${closeBtn}</h2>${body}
     <p class="muted">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? '<br>' + esc(r.note) : ''}</p>
-    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : '<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة (رقم المالك)</button>'}`, m => {
+    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : '<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>'}`, m => {
     m.querySelector('#mvoid')?.addEventListener('click', async () => {
-      const owner = await requireOwner('إلغاء مشتريات أو مصروف'); if (!owner) return;
+      const owner = approver();
       if (!(await confirmModal('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة', true))) return;
       const voided = { ...r, voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
       const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
       if ((await db.get(store, r.id))?.voidedAt) { closeModal(back); after?.(); toast('هاي الحركة ملغية من قبل', true); return; }
-      if (type === 'buy' && !r.legacy) for (const l of r.lines) if (l.sku) ops.push({ store: 'stock_moves', value: { id: uuid(), at: nowISO(), sku: l.sku, qty: -l.qty, kind: 'purchase_void', refId: r.id } });
+      if (type === 'buy' && !r.legacy) { // take back exactly what this purchase added, also when a later count had already included it
+        const net = new Map(); for (const v of await db.all('stock_moves')) if (v.refId === r.id && ['purchase', 'purchase_late'].includes(v.kind)) net.set(v.sku, (net.get(v.sku) || 0) + v.qty);
+        for (const [sku, q] of net) if (q) ops.push({ store: 'stock_moves', value: { id: uuid(), at: nowISO(), sku, qty: -q, kind: 'purchase_void', refId: r.id } });
+      }
       await db.putMany(ops);
       closeModal(back); after?.(); toast('انلغت');
     });
@@ -1261,7 +1280,7 @@ function openExpense(after) {
       if (!kindName) return say('اكتب شو المصروف');
       const amount = parseJOD(f.amount.value);
       if (!amount) return say('اكتب المبلغ بالدينار، مثلاً 1.500');
-      const rec = { id: uuid(), at: nowISO(), userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null,
+      const rec = { id: uuid(), at: nowISO(), userId: S.user.id, userName: who(), shiftId: S.shift?.id ?? null,
         kind, kindName, amountFils: amount, paidFrom: paid(), note: f.note.value.trim() || null };
       btn.disabled = true;
       try {
@@ -1280,7 +1299,28 @@ async function openInvoiceFile(text, after) {
     && d.lines.every(l => l.label && l.qty > 0 && Number.isInteger(l.totalFils) && l.totalFils > 0)
     && d.lines.reduce((a, l) => a + l.totalFils, 0) === d.totalFils;
   if (!ok) { toast('هاد مش ملف فاتورة صحيح', true); return; }
+  matchLines(d.lines);
   await openInvoice(d, after);
+}
+
+// Find each line's item in the shop's list. Items the shop added itself may carry a slightly different name in the file,
+// so a similar one among them is asked about; a new item is only made when nothing the shop added looks like it.
+function matchLines(lines) {
+  const SUPPLY = norm('مواد'), builtIn = new Set(SEED_PRODUCTS.map(p => p.sku));
+  for (const l of lines) {
+    if (l.sku && S.products.some(p => p.sku === l.sku)) continue;
+    const coded = l.barcode ? byCode(l.barcode) : null, p = coded || S.products.find(x => norm(x.name) === norm(l.label));
+    l.supply = l.cat ? norm(l.cat).startsWith(SUPPLY) : false;
+    const sect = l.cat && !l.supply ? pickCats().find(c => norm(c.name) === norm(l.cat)) : null;
+    if (l.cat || !l.category) l.category = l.supply ? 'hot' : sect?.id || 'other';
+    l.catUnknown = Boolean(l.cat && !l.supply && !sect);
+    if (p) { l.sku = p.sku; l.check = Boolean(coded && norm(coded.name) !== norm(l.label)); continue; }
+    const like = findItems(S.products, l.label), own = like.filter(x => !builtIn.has(x.sku));
+    const twice = l.barcode && lines.some(x => x !== l && x.barcode === l.barcode && x.label !== l.label);
+    if (own.length) l.maybe = own.slice(0, 3).map(x => x.name);
+    else if ((l.sellFils || l.supply) && !twice) l.create = true;
+    else if (like.length === 1) { l.sku = like[0].sku; l.check = true; }
+  }
 }
 
 // The filled Excel template: find each item in the shop's list, then open the same screen for checking.
@@ -1289,18 +1329,7 @@ async function openPurchaseSheet(buf, after) {
   const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Amman' }).format(new Date());
   if (!d.errors && d.date > today) d.errors = ['تاريخ الفاتورة بالمستقبل'];
   if (d.errors) { openModal(`<h2>الملف بده تصليح ${closeBtn}</h2><p>ما دخل شي. صلّح هدول بالملف وارفعه كمان مرة:</p><ul>${d.errors.slice(0, 30).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`); return; }
-  const SUPPLY = norm('مواد');
-  for (const l of d.lines) {
-    const coded = l.barcode ? byCode(l.barcode) : null, p = coded || S.products.find(x => norm(x.name) === norm(l.label));
-    l.supply = l.cat ? norm(l.cat).startsWith(SUPPLY) : false;
-    const sect = l.cat && !l.supply ? pickCats().find(c => norm(c.name) === norm(l.cat)) : null;
-    l.category = l.supply ? 'hot' : sect?.id || 'other';
-    l.catUnknown = Boolean(l.cat && !l.supply && !sect);
-    if (p) { l.sku = p.sku; l.check = Boolean(coded && norm(coded.name) !== norm(l.label)); continue; }
-    const like = findItems(S.products, l.label);
-    if (like.length === 1) { l.sku = like[0].sku; l.check = true; }
-    else if (!like.length && (l.sellFils || l.supply) && !(l.barcode && d.lines.some(x => x !== l && x.barcode === l.barcode && x.label !== l.label))) l.create = true;
-  }
+  matchLines(d.lines);
   const stampDay = d.date || today;
   await openInvoice({ ...d, fromSheet: true, no: d.no || `x${(await sha256(JSON.stringify([stampDay, d]))).slice(0, 16)}`, noNumber: !d.no,
     at: stampDay === today ? nowISO() : `${stampDay}T12:00:00+03:00` }, after);
@@ -1312,6 +1341,12 @@ async function openInvoice(d, after) {
   const old = same.find(r => r.totalFils === d.totalFils || norm(r.supplier) === norm(d.supplier));
   if (same.length && !old) d.idSuffix = `~${same.length + 1}`;
   if (old) { toast(old.voidedAt ? 'هاي الفاتورة دخلت قبل وانلغت' : `هاي الفاتورة مسجّلة من قبل (${old.userName})`, true); return; }
+  // The same invoice typed by hand, or taken from another file, has another number: same day and same total is enough to stop and ask.
+  const twin = (await db.all('purchases')).find(r => !r.voidedAt && !r.legacy && r.totalFils === d.totalFils && dayOf(r.at) === dayOf(d.at));
+  if (twin && !(await confirmModal('يمكن مسجّلة من قبل', `في مشتريات بنفس اليوم ونفس المجموع <b class="num">${fmt(twin.totalFils)}</b> سجّلها ${esc(twin.userName)}${twin.supplier ? ` (${esc(twin.supplier)})` : ''}. إذا دخلت مرتين بيتضاعف المخزون.`, 'هاي فاتورة ثانية، كمّل', true))) return;
+  // Items counted after the goods arrived: their count already includes them.
+  const moves = await db.all('stock_moves'), t = new Date(d.at).toISOString();
+  d.late = [...new Set(moves.filter(m => m.reason === 'count' && m.at > t).map(m => m.sku))];
   openPurchase(after, d);
 }
 
@@ -1385,9 +1420,10 @@ function openPurchase(after, inv = null, draft = null) {
   });
   // What the file said about a line, and whether it needs a look before saving.
   const lineNote = l => {
-    if (!l.product) return ['warn', 'مش معروف: لازم تختاره أو تزيده جديد'];
+    if (!l.product) return ['warn', l.src.maybe ? `شبيه بـ ${l.src.maybe.map(esc).join('، ')}: اكبس اختار وحدّد إذا نفسه أو جديد` : 'مش معروف: لازم تختاره أو تزيده جديد'];
     if (l.isNew && l.src.catUnknown) return ['warn', `صنف جديد · القسم "${esc(l.src.cat)}" مش موجود بالتطبيق، فبيدخل تحت أخرى`];
     if (l.isNew) return ['', `صنف جديد${l.product.price_fils != null ? ` · بيع ${fmt(l.product.price_fils)}` : ' · مواد مش للبيع'}. تأكد إنه مش مسجّل باسم ثاني`];
+    if (inv?.late?.includes(l.sku)) return ['warn', 'انعدّ بعد هالفاتورة: عدده ما بيزيد، بس الكلفة بتنسجل'];
     if (l.src.check) return ['warn', `بالملف: ${esc(l.src.label)} (تأكد إنه نفسه)`];
     if (l.src.sellFils && l.product.price_fils != null && l.src.sellFils !== l.product.price_fils) return ['warn', `سعر البيع بالملف ${fmt(l.src.sellFils)} وبالتطبيق ${fmt(l.product.price_fils)}: سعر التطبيق ما رح يتغيّر`];
     return ['muted', `بالملف: ${esc(l.src.label)}`];
@@ -1401,11 +1437,11 @@ function openPurchase(after, inv = null, draft = null) {
       : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 ارفع ملف مشتريات (إكسل)</button><input type="file" id="add-filef" accept=".xlsx,.json,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden><p style="margin:6px 0 0;font-size:.85rem"><a href="hufhuf-purchases-template.xlsx" download>⬇️ نزّل القالب الفاضي</a></p>'}
     <div class="list" id="plines" style="margin-top:8px"></div>
     <div class="kv" id="ptotal"></div>
-    ${paidFromHTML()}
+    ${paidFromHTML(!S.shift || Boolean(inv))}
     <label>ملاحظة (اختياري)</label><input id="pnote" autocomplete="off">
     <p class="warn" hidden></p>
     <button class="btn-primary btn-big" id="psave" style="margin-top:12px">حفظ المشتريات</button>`, (m, back0) => {
-    const paid = bindPaid(m);
+    const paid = bindPaid(m, !S.shift || Boolean(inv));
     const draw = () => {
       m.querySelector('#plines').innerHTML = lines.length ? lines.map((l, i) => `
         <div class="item"><div class="row"><b>${esc(l.name)}${l.isNew ? ' <span class="badge">جديد</span>' : ''}</b>
@@ -1458,7 +1494,7 @@ function openPurchase(after, inv = null, draft = null) {
       if (how !== 'old') return;
       const q = await pickProduct('أي صنف هاد؟'); if (!q) return;
       const l = await purchaseLine(q); if (!l) return;
-      if (await requireOwner('ربط باركود بصنف')) l.link = code; else toast('انزاد الصنف بدون ربط الباركود');
+      l.link = code;
       push(l);
     };
     back0._onScan = addCode;
@@ -1484,7 +1520,7 @@ function openPurchase(after, inv = null, draft = null) {
         }
         for (const l of lines) l.sku = l.product.sku;
         const now = nowISO(), at = inv ? new Date(inv.at).toISOString() : now;
-        rec = { id: recId, at, userId: S.user.id, userName: S.user.name, shiftId: S.shift?.id ?? null, ...(inv ? { invoiceNo: inv.noNumber ? null : inv.no, enteredAt: now } : {}),
+        rec = { id: recId, at, userId: S.user.id, userName: who(), shiftId: inv && paid() !== 'drawer' && dayOf(at) !== dayOf(now) ? null : S.shift?.id ?? null, ...(inv ? { invoiceNo: inv.noNumber ? null : inv.no, enteredAt: now } : {}),
           supplier: m.querySelector('#sup').value.trim() || null, paidFrom: paid(), note: m.querySelector('#pnote').value.trim() || null,
           lines: lines.map(l => ({ sku: l.sku, name: l.name, qty: l.qty, totalFils: l.totalFils, unitFils: Math.round(l.totalFils / l.qty) })),
           totalFils: lines.reduce((a, l) => a + l.totalFils, 0) };
@@ -1493,16 +1529,26 @@ function openPurchase(after, inv = null, draft = null) {
           const t = sum.get(l.sku) || { qty: 0, fils: 0, line: l }; t.qty += l.qty; t.fils += l.totalFils; t.per = l.per || t.per; sum.set(l.sku, t);
           ops.push({ store: 'stock_moves', value: { id: `${recId}-${i}`, at, sku: l.sku, qty: l.qty, kind: 'purchase', refId: rec.id, costFils: l.totalFils } });
         });
-        // Only cost, box size and the purchase date change on an item. The same item on two lines gets the average cost; a free gift keeps the old cost.
+        // Stock follows the goods: (1) sales of an item nobody had ever counted or bought through the system left it below zero, so it
+        // starts from zero when these goods arrive; (2) goods already inside a later count are not added a second time.
+        const moves = await db.all('stock_moves');
+        for (const [sku, t] of sum) {
+          const mine = moves.filter(v => v.sku === sku), before = mine.filter(v => v.at < at), counted = mine.filter(v => v.reason === 'count' && v.at > at).sort((a, b) => a.at.localeCompare(b.at))[0];
+          const bal = +before.reduce((a, v) => a + v.qty, 0).toFixed(3);
+          if (counted) ops.push({ store: 'stock_moves', value: { id: `${recId}-late-${sku}`, at: counted.at, sku, qty: -t.qty, kind: 'purchase_late', refId: rec.id } });
+          else if (bal < 0 && !before.some(v => v.reason === 'count' || v.kind === 'purchase')) ops.push({ store: 'stock_moves', value: { id: `${recId}-zero-${sku}`, at: new Date(new Date(at) - 1).toISOString(), sku, qty: -bal, kind: 'opening', refId: rec.id } });
+        }
+        // Only cost, box size and the purchase date change on an item. An older invoice entered late does not replace a newer cost. The same item on two lines gets the average cost; a free gift keeps the old cost.
         for (const [sku, t] of sum) {
           const base = fresh.get(sku) || t.line.product;
+          if (base.last_bought_at > at && base.cost_fils != null) continue;
           fresh.set(sku, { ...base, ...(t.fils > 0 ? { cost_fils: Math.round(t.fils / t.qty) } : {}), ...(t.per ? { pack_size: t.per } : {}), last_bought_at: at, updatedAt: now });
         }
         for (const l of lines) if (l.link && !byCode(l.link, [...fresh.values()])) {
           const p = fresh.get(l.sku); fresh.set(l.sku, withCode(p, l.link)); ops.push(logEvent('barcode_link', { sku: l.sku, barcode: l.link, extra: Boolean(p.barcode) }));
         }
         for (const sku of sum.keys()) ops.push({ store: 'products', value: fresh.get(sku) });
-        ops.push(logEvent('purchase', { id: rec.id, totalFils: rec.totalFils, paidFrom: rec.paidFrom, newSkus: [...new Set(lines.filter(l => l.isNew).map(l => l.sku))] }));
+        ops.push(logEvent('purchase', { id: rec.id, supplier: rec.supplier, totalFils: rec.totalFils, paidFrom: rec.paidFrom, newSkus: [...new Set(lines.filter(l => l.isNew).map(l => l.sku))] }));
         for (const l of lines.filter((x, i) => x.isNew && lines.findIndex(y => y.sku === x.sku) === i)) ops.push(logEvent('product_add', { sku: l.sku, from: 'purchase', after: { name: l.product.name, price_fils: l.product.price_fils, barcode: l.product.barcode } }));
         await db.putMany(ops);
       } catch (e) { stop(`ما انحفظت المشتريات. الأصناف ما راحت: اكبس حفظ كمان مرة (${errText(e)})`); return; }
@@ -1532,7 +1578,7 @@ function purchaseLine(p, barcode = null, was = null) {
           <label>التصنيف</label><select name="category">${catOptions()}</select>
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><div class="row"><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off"><button type="button" data-cam style="flex:none">📷</button></div>`
-        : `<p class="muted">${p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
+        : `<p class="muted">${!boss() ? '' : p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
         <div class="row"><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
         <div class="seg" id="kq" ${isKiloItem(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
         <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" value="${esc(was?.qty)}" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
@@ -1585,7 +1631,7 @@ function purchaseLine(p, barcode = null, was = null) {
         // Typing pieces where boxes are asked, or a wrong digit, spoils cost and stock: ask once when the numbers look odd.
         const unit = total / qty, sell = isNew ? (forSale ? parseJOD(f.price.value) : null) : p.status === 'supply' ? null : p.price_fils, last = p?.cost_fils;
         const odd = total === 0 ? 'المبلغ صفر. إذا هدية من المورّد' : sell && unit >= sell ? `تكلفة الحبة ${fmt(Math.round(unit))} مش أقل من سعر البيع ${fmt(sell)}. تأكد من الكمية والمبلغ. إذا صح`
-          : last > 0 && (unit > last * 1.6 || unit < last * 0.6) ? `تكلفة الحبة ${fmt(Math.round(unit))} بعيدة عن آخر مرة (${fmt(last)})${per ? `، والكمية طلعت ${qtyFmt(qty)} حبة` : ''}. تأكد. إذا صح` : '';
+          : last > 0 && (unit > last * 1.6 || unit < last * 0.6) ? `تكلفة الحبة ${fmt(Math.round(unit))} بعيدة عن آخر مرة${boss() ? ` (${fmt(last)})` : ''}${per ? `، والكمية طلعت ${qtyFmt(qty)} حبة` : ''}. تأكد. إذا صح` : '';
         let product = p;
         if (isNew) {
           const name = f.elements.name.value.trim(); if (!name) return say('اكتب اسم الصنف');
@@ -1679,9 +1725,10 @@ function lineCost(l) {
 async function stockLevels() {
   const lv = new Map();
   for (const m of await db.all('stock_moves')) {
-    const r = lv.get(m.sku) || { qty: 0, counted: false, lastCountAt: null };
+    const r = lv.get(m.sku) || { qty: 0, counted: false, known: false, lastCountAt: null };
     r.qty += m.qty;
     if (m.reason === 'count') { r.counted = true; if (!r.lastCountAt || m.at > r.lastCountAt) r.lastCountAt = m.at; }
+    if (r.counted || m.kind === 'purchase') r.known = true; // a number to rely on: a count, or a purchase entered in the system
     lv.set(m.sku, r);
   }
   return lv;
@@ -1703,15 +1750,16 @@ function parseCount(v) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-function adminStock(body) {
-  let filter = 'all', lv = new Map(), pendingCode = null;
+function adminStock(body, focus) {
+  let sect = '', filter = 'all', lv = new Map(), pendingCode = null;
   const COUNT = `hufhuf-count-${S.user.id}`, draft = kept(COUNT);
   const counts = new Map(draft?.counts || []);  // sku -> { text, at }: the count typed and when it was typed
   const edits = new Map(draft?.edits || []);    // sku -> { barcode?, more?, price?, cost? } typed text
   const stash = () => keep(COUNT, counts.size || edits.size ? { counts: [...counts], edits: [...edits] } : null);
   const open = new Set();    // rows with details shown
-  body.innerHTML = `<p class="muted">صنف صنف: اكتب العدد الموجود، وافتح ▾ لتسجّل الباركود وسعر البيع والتكلفة (التكلفة مش إجبارية). بالآخر اكبس حفظ. بعدها البيع والمشتريات بيحرّكوا المخزون لحالهم.</p>
-    <div class="row"><input id="sq" type="search" placeholder="ابحث" autocomplete="off"><button id="sscan" style="flex:none" aria-label="امسح باركود">📷</button></div>
+  body.innerHTML = `<p class="muted">لكل صنف: المفروض حسب النظام، واكتب العدد الحقيقي. الفرق بيطلع لحاله. بالآخر اكبس حفظ. ▾ للباركود والسعر.</p>
+    <div class="row"><select id="ssec" aria-label="القسم"></select><button id="sx" style="flex:none">📤 إكسل</button></div>
+    <div class="row"><input id="sq" type="search" placeholder="ابحث" value="${esc(focus)}" autocomplete="off"><button id="sscan" style="flex:none" aria-label="امسح باركود">📷</button></div>
     <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button></div>
     ${counts.size || edits.size ? '<p class="alert" id="sdraft">رجّعنا الجرد اللي ما انحفظ. كمّل واكبس حفظ، أو <button class="btn-ghost" id="sclear">امسحه</button></p>' : ''}
     <p class="alert" id="spend" hidden></p>
@@ -1720,44 +1768,48 @@ function adminStock(body) {
     <button class="btn-primary btn-big" id="ssave" style="position:sticky;bottom:0">حفظ</button>`;
   const val = (sku, field, orig) => edits.get(sku)?.[field] ?? orig;
   const hasBarcode = p => Boolean(String(val(p.sku, 'barcode', p.barcode ?? '')).trim());
-  const countable = p => p.status !== 'inactive' && p.status !== 'inactive_planned' && !p.price_presets;
+  const countable = canCount;
+  body.querySelector('#ssec').innerHTML = '<option value="">كل الأقسام</option>' + countSections().map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
+  const gap = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? '' : diffQty(+(n - r.qty).toFixed(3)); };
+  const diffQty = d => (d === 0 ? '✓' : `<span class="${tone(d)}">${d > 0 ? '+' : ''}${qtyFmt(d)}</span>`);
   const hasPrice = p => p.status === 'supply' || String(val(p.sku, 'price', p.price_fils != null ? '1' : '')).trim() !== '';
   const draw = () => {
     const q = body.querySelector('#sq').value.trim().toLowerCase();
     let list = S.products.filter(countable);
     if (q) list = findItems(list, q, p => p.name, p => hasCode(p, q));
+    if (sect && !q) list = countSections(list).find(g => g.id === sect)?.items || [];
     if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
     if (filter === 'info') list = list.filter(p => !hasBarcode(p) || !hasPrice(p));
-    if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.counted && lv.get(p.sku).qty <= LOW_STOCK);
+    if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.known && lv.get(p.sku).qty <= LOW_STOCK);
     const pend = body.querySelector('#spend');
     pend.hidden = !pendingCode;
     if (pendingCode) pend.innerHTML = `باركود <b class="num">${esc(pendingCode)}</b> مش مربوط. اكبس "اربطه هون" عند الصنف تبعه. <button class="btn-ghost" id="spx">إلغاء</button>`;
-    body.querySelector('#slist').innerHTML = `<p class="muted">${list.length} صنف</p>` + list.map(p => {
+    body.querySelector('#slist').innerHTML = `<p class="muted">${list.length} صنف${counts.size ? ` · انكتب ${counts.size}` : ''}</p>` + (q ? [{ items: list }] : countSections(list)).map(g => (g.name ? `<h3 style="margin:10px 0 0">${esc(g.name)} <span class="muted">(${g.items.length})</span></h3>` : '') + g.items.map(p => {
       const r = lv.get(p.sku), isOpen = open.has(p.sku);
-      const now = r?.counted ? `<span class="num ${r.qty <= LOW_STOCK ? 'down' : ''}">${qtyFmt(r.qty)}</span>` : 'ما انعدّ';
+      const now = r?.known ? `<b class="num ${r.qty <= LOW_STOCK ? 'down' : ''}">${qtyFmt(+r.qty.toFixed(3))}</b>${r.counted ? '' : ' (من المشتريات)'}` : 'مش مسجّل';
       const tags = [!hasBarcode(p) && 'بدون باركود', !hasPrice(p) && 'بدون سعر', p.status === 'supply' && 'مواد'].filter(Boolean);
       return `<div class="item" data-row="${p.sku}">
         <div class="row" style="align-items:center">
           <button type="button" class="btn-ghost" data-open="${p.sku}" style="flex:1;text-align:start;padding:4px">
             <b>${esc(p.name)}</b> ${isOpen ? '▴' : '▾'}${tags.map(t => ` <span class="badge">${t}</span>`).join('')}
-            <div class="muted" style="font-size:.8rem">بالنظام: ${now}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
+            <div class="muted" style="font-size:.8rem">المفروض: ${now}${codesOf(p).length ? ` · <span class="num">${esc(codesOf(p)[0])}</span>` : ''}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
           ${pendingCode ? `<button type="button" class="${hasBarcode(p) ? '' : 'btn-primary'}" data-link="${p.sku}" style="flex:none">${hasBarcode(p) ? 'باركود ثاني' : 'اربطه هون'}</button>` : ''}
-          <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku)?.text)}" style="max-width:80px" autocomplete="off">
+          <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku)?.text)}" style="max-width:80px" autocomplete="off"><span class="num" data-gap="${p.sku}" style="flex:none;min-width:34px;text-align:center">${gap(p.sku)}</span>
         </div>
         ${isOpen ? `<div class="sdet">
           <label>الباركود</label><div class="row"><input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', p.barcode ?? ''))}" autocomplete="off"><button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
           ${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].length ? `<p class="muted" style="font-size:.8rem">باركود ثاني: <span class="num">${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].map(esc).join('، ')}</span></p>` : ''}
           <div class="row">
             ${p.status === 'supply' ? '' : `<div><label>سعر البيع</label><input data-f="price" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'price', p.price_fils != null ? fmt(p.price_fils) : ''))}" autocomplete="off"></div>`}
-            <div><label>التكلفة للحبة (اختياري)</label><input data-f="cost" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'cost', p.cost_fils != null ? fmt(p.cost_fils) : ''))}" placeholder="0.200 أو علبة 4.800/24" autocomplete="off"></div>
+            <div ${!boss() && p.cost_fils != null ? 'hidden' : ''}><label>التكلفة للحبة (اختياري)</label><input data-f="cost" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'cost', boss() && p.cost_fils != null ? fmt(p.cost_fils) : ''))}" placeholder="0.200 أو علبة 4.800/24" autocomplete="off"></div>
           </div></div>` : ''}
       </div>`;
-    }).join('');
+    }).join('')).join('');
   };
   const setEdit = (sku, field, v) => { edits.set(sku, { ...(edits.get(sku) || {}), [field]: v }); stash(); };
   const list = body.querySelector('#slist');
   list.addEventListener('input', e => {
-    const c = e.target.closest('[data-count]'); if (c) { if (c.value.trim()) counts.set(c.dataset.count, { text: c.value, at: nowISO() }); else counts.delete(c.dataset.count); stash(); }
+    const c = e.target.closest('[data-count]'); if (c) { if (c.value.trim()) counts.set(c.dataset.count, { text: c.value, at: nowISO() }); else counts.delete(c.dataset.count); stash(); body.querySelector(`[data-gap="${c.dataset.count}"]`).innerHTML = gap(c.dataset.count); }
     const f = e.target.closest('[data-f][data-sku]'); if (f) setEdit(f.dataset.sku, f.dataset.f, f.value);
   });
   list.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.f === 'barcode') e.preventDefault(); });
@@ -1779,7 +1831,7 @@ function adminStock(body) {
   });
   body.querySelector('#spend').addEventListener('click', e => { if (e.target.id === 'spx') { pendingCode = null; draw(); } });
   // Scan (camera or a barcode reader): jump to the item that has this barcode, or pick the item to link it to.
-  const showAll = q => { filter = 'all'; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x.dataset.f === 'all')); body.querySelector('#sq').value = q; };
+  const showAll = q => { filter = 'all'; sect = ''; body.querySelector('#ssec').value = ''; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x.dataset.f === 'all')); body.querySelector('#sq').value = q; };
   const scan = code => {
     const typed = [...edits].find(([, e]) => [e.barcode, ...(e.more || [])].some(c => c && codeKey(c) === codeKey(code)))?.[0];
     const p = typed ? S.products.find(x => x.sku === typed) : byCode(code);
@@ -1788,6 +1840,8 @@ function adminStock(body) {
     pendingCode = code; showAll(''); draw(); toast('ابحث عن الصنف واكبس "اربطه هون"');
   };
   const box = body.closest('.modal-back'); if (box) box._onScan = scan;
+  body.querySelector('#ssec').onchange = e => { sect = e.target.value; body.querySelector('#sq').value = ''; draw(); };
+  body.querySelector('#sx').onclick = () => exportCount(counts);
   body.querySelector('#sscan').onclick = () => openScanner(scan);
   body.querySelector('#sclear')?.addEventListener('click', async () => {
     if (!(await confirmModal('امسح الجرد', 'بدك تمسح الجرد اللي ما انحفظ؟', 'امسح', true))) return;
@@ -1806,6 +1860,8 @@ function adminStock(body) {
     try {
       await reload();
       const at = nowISO(), ops = [], bad = [], moves = await db.all('stock_moves');
+      // A count belongs to the open shift; one done right after closing belongs to the shift that was just closed.
+      const done = S.shift || (await db.all('shifts')).filter(s => s.closedAt > new Date(Date.now() - 3600e3).toISOString()).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0];
       const taken = new Map(S.products.flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
       for (const [sku, e] of edits) if (e.barcode !== undefined) { const p = S.products.find(x => x.sku === sku); if (p?.barcode && taken.get(codeKey(p.barcode)) === sku) taken.delete(codeKey(p.barcode)); }
       const nameOf = sku => S.products.find(x => x.sku === sku)?.name ?? sku;
@@ -1823,7 +1879,7 @@ function adminStock(body) {
           const v = e.price.trim();
           if (v) { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: سعر البيع "${v}" مش رقم صحيح، مثلاً 0.350`); continue; } next.price_fils = f; }
         }
-        if (e.cost !== undefined) {
+        if (e.cost !== undefined && (boss() || p.cost_fils == null)) {
           const v = e.cost.trim();
           if (!v) next.cost_fils = null;
           else { const f = parseCost(v); if (f === null) { bad.push(`${p.name}: التكلفة "${v}" مش صحيحة، مثلاً 0.200 أو 4.800/24`); continue; } next.cost_fils = f; }
@@ -1840,7 +1896,7 @@ function adminStock(body) {
         if (n === null) { bad.push(`${nameOf(sku)}: العدد "${c.text}" مش رقم`); continue; }
         // Compared with the stock at the moment it was typed, so cups sold while counting are still taken off.
         const was = moves.reduce((a, m) => a + (m.sku === sku && m.at <= c.at ? m.qty : 0), 0);
-        ops.push({ store: 'stock_moves', value: { id: uuid(), at: c.at, sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, userId: S.user.id, userName: S.user.name } });
+        ops.push({ store: 'stock_moves', value: { id: uuid(), at: c.at, sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, shiftId: done?.id ?? null, userId: S.user.id, userName: who() } });
         counted++;
       }
       if (bad.length) { stop(`ما انحفظ شي لسا. صلّح هدول:<br>${bad.map(esc).join('<br>')}`); return; }
@@ -1866,8 +1922,10 @@ const tone = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
 const dayOf = iso => new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Amman' });
 
 async function adminPerf(body, focus) {
+  if (!boss()) return;
   let period = 'month';
-  body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
+  body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="ppos"></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
+  if (!focus) positionCard(body.querySelector('#ppos'));
   const [sales, voids, exps, shifts, buys, moves] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases'), db.all('stock_moves')]);
   const voided = new Set(voids.map(v => v.saleId));
   const bySku = new Map(S.products.map(p => [p.sku, p]));
@@ -2060,9 +2118,238 @@ function coffeeKiloHTML(sales, voided, buys, moves, bySku) {
   return h;
 }
 
+/* ---------- who sees what ----------
+   Owners see everything. Every other account can do all the daily work without an owner PIN, but sees
+   no cost, profit or performance, and only the sales and invoices of its own shifts. */
+const boss = () => S.user?.role === 'owner';
+// The person really holding the phone. The shared account asks for a name when a shift starts.
+const who = () => (S.user?.askName && S.person) || S.user?.name || null;
+const ownShift = s => Boolean(s && s.userId === S.user?.id && (!S.user.askName || (s.id === S.shift?.id && s.userName === who())));
+const seesShift = s => boss() || ownShift(s);
+const byMe = r => r.userId === S.user?.id && (!S.user.askName || r.userName === who());
+async function ownShiftIds() { return new Set((await db.all('shifts')).filter(ownShift).map(s => s.id)); }
+
+/* ---------- shift archive: open any shift of any day ---------- */
+const spanTxt = s => `${dtm(s.openedAt)} ← ${s.closedAt ? dtm(s.closedAt) : 'لسا مفتوح'}`;
+async function adminShifts(body) {
+  const all = (await db.all('shifts')).filter(seesShift).sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+  const names = [...new Set(all.map(s => s.userName))];
+  body.innerHTML = `<p class="muted">اكبس على أي شفت لتشوف فواتيره ومشترياته والصندوق والجرد.</p>
+    <div class="row"><input type="date" id="hd" aria-label="اليوم">${names.length > 1 ? `<select id="hu"><option value="">كل الأشخاص</option>${names.map(n => `<option>${esc(n)}</option>`).join('')}</select>` : ''}</div>
+    <div class="list" id="hl" style="margin-top:8px"><p class="muted">عم نحمّل…</p></div>`;
+  const tot = new Map(await Promise.all(all.map(async s => [s.id, s.totals && s.closedAt ? s.totals : await shiftTotals(s)])));
+  const draw = () => {
+    const d = body.querySelector('#hd').value, u = body.querySelector('#hu')?.value || '';
+    const rows = all.filter(s => (!u || s.userName === u) && (!d || (dayOf(s.openedAt) <= d && dayOf(s.closedAt || nowISO()) >= d)));
+    body.querySelector('#hl').innerHTML = rows.map(s => `<button class="item" style="text-align:start" data-sh="${s.id}">
+      <div class="row"><b>${s.closedAt ? '' : '🟢 '}${esc(s.userName)}</b><span class="num" style="text-align:end">${fmt(tot.get(s.id).total)}</span></div>
+      <div class="muted" style="font-size:.8rem">${spanTxt(s)}${s.closedAt ? ` · الدرج: ${diffTxt(s.diffFils)}` : ''}${s.settled ? ' · ✅ تحاسب' : ''}</div></button>`).join('') || '<p class="muted">ما في شفتات بهاد اليوم</p>';
+  };
+  body.querySelector('#hd').onchange = draw; body.querySelector('#hu')?.addEventListener('change', draw);
+  body.querySelector('#hl').addEventListener('click', e => { const b = e.target.closest('[data-sh]'); if (b) shiftDetail(b.dataset.sh, () => adminShifts(body)); });
+  draw();
+}
+const diffTxt = d => (!d ? 'مضبوط ✓' : d > 0 ? `زيادة <b class="num">${fmt(d)}</b>` : `<b class="down">ناقص <span class="num">${fmt(-d)}</span></b>`);
+
+// Every number typed in a count, next to what the system expected. The first count of an item has nothing to compare with.
+function countRows(moves, pick) {
+  const seen = new Set(), out = [];
+  for (const m of [...moves].sort((a, b) => a.at.localeCompare(b.at))) {
+    if (m.reason === 'count') {
+      if (pick(m)) { const p = S.products.find(x => x.sku === m.sku); out.push({ m, p, name: p?.name ?? m.sku, was: +(m.counted - m.qty).toFixed(3), diff: m.qty, first: !seen.has(m.sku), value: p?.status === 'supply' ? 0 : Math.round(m.qty * (p?.price_fils || 0)) }); }
+      seen.add(m.sku);
+    } else if (m.kind === 'purchase') seen.add(m.sku);
+  }
+  return out;
+}
+async function shiftDetail(id, after) {
+  const s = await db.get('shifts', id); if (!s || !seesShift(s)) return;
+  const [sales, voids, cols, buys, exps, moves] = await Promise.all([db.byIndex('sales', 'shiftId', id), db.byIndex('voids', 'shiftId', id), db.byIndex('collections', 'shiftId', id),
+    db.byIndex('purchases', 'shiftId', id), db.byIndex('expenses', 'shiftId', id), db.all('stock_moves')]);
+  const t = await shiftTotals(s), dead = new Map(voids.map(v => [v.saleId, v])), end = s.closedAt || nowISO();
+  const counts = countRows(moves, m => (m.shiftId ? m.shiftId === id : m.at >= s.openedAt && m.at <= end));
+  const real = counts.filter(c => !c.first && c.diff), miss = real.filter(c => c.diff < 0), missVal = -miss.reduce((a, c) => a + c.value, 0);
+  const money = (r, name, v) => `<div class="item ${r.voidedAt ? 'void' : ''}"><div class="row"><b>${esc(name)}</b><span class="num" style="text-align:end">${fmt(v)}</span></div>
+    <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? ' · ' + esc(r.note) : ''}</div>${r.lines ? `<div style="font-size:.85rem">${r.lines.map(l => `${qtyFmt(l.qty)}× ${esc(l.name)} <span class="num">${fmt(l.totalFils)}</span>`).join('، ')}</div>` : ''}</div>`;
+  const box = (title, n, html, open) => `<details ${open ? 'open' : ''}><summary><b>${title}</b> <span class="muted">(${n})</span></summary><div class="list">${html || '<p class="muted">ما في</p>'}</div></details>`;
+  const back = openModal(`<h2>شفت ${esc(s.userName)} ${closeBtn}</h2><p class="muted">${spanTxt(s)}${s.closedByName && s.closedByName !== s.userName ? ` · سكّره ${esc(s.closedByName)}` : ''}</p>
+    <h3>💰 الصندوق</h3>
+    <div class="kv"><span>فتح الصندوق وفيه</span><span class="num">${fmt(s.openingFils)}</span>
+      <span>المفروض آخر الشفت</span><span class="num">${fmt(s.closedAt ? s.expectedFils ?? t.expectedCash : t.expectedCash)}</span>
+      ${s.closedAt ? `<span>انعدّ آخر الشفت</span><span class="num">${fmt(s.countedFils)}</span><span><b>الفرق</b></span><span>${diffTxt(s.diffFils)}</span>` : ''}
+      ${miss.length ? `<span><b>نقص البضاعة بسعر البيع</b></span><span class="num down"><b>${fmt(missVal)}</b></span>` : ''}</div>
+    ${s.note ? `<p class="muted">ملاحظة: ${esc(s.note)}</p>` : ''}
+    ${s.settled ? `<p class="alert" style="border-color:var(--good)">✅ تحاسب: ${dtm(s.settled.at)} · ${esc(s.settled.by)}${s.settled.note ? ` · ${esc(s.settled.note)}` : ''}</p>` : boss() && s.closedAt ? '<button class="btn-big" id="settle">✅ تمت المحاسبة على هالشفت</button>' : ''}
+    <details><summary><b>📊 ملخص المبيعات</b> <span class="num">${fmt(t.total)}</span></summary>${totalsHTML(s, t)}</details>
+    ${box('🧾 فواتير البيع', sales.length, sales.sort((a, b) => b.at.localeCompare(a.at)).map(x => `<div class="item ${dead.has(x.id) ? 'void' : ''}"><div class="row"><b>#${x.no}</b><span class="muted">${tm(x.at)} · ${METHOD_NAME[x.method]}${x.customerName ? ' · ' + esc(x.customerName) : ''}</span><b class="num" style="text-align:end">${fmt(x.totalFils)}</b></div>
+      <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · ${esc(x.userName)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : ''}</div>`).join(''))}
+    ${box('🛒 المشتريات', buys.length, buys.map(r => money(r, r.supplier || 'مشتريات', r.totalFils)).join(''))}
+    ${box('💸 المصاريف', exps.length, exps.map(r => money(r, r.kindName, r.amountFils)).join(''))}
+    ${cols.length ? box('تحصيل ديون', cols.length, cols.map(c => `<div class="item row"><b>${esc(c.customerName)}</b><span class="num" style="text-align:end">${fmt(c.fils)} ${METHOD_NAME[c.method]}</span></div>`).join('')) : ''}
+    ${box('📦 الجرد', counts.length, counts.length ? `<table class="ptable"><tr><th>الصنف</th><th>المفروض</th><th>انعدّ</th><th>الفرق</th><th>قيمته</th></tr>${[...counts].sort((a, b) => a.first - b.first || a.value - b.value).map(c => `<tr><td>${esc(c.name)}</td><td class="num">${c.first ? 'أول جرد' : qtyFmt(c.was)}</td><td class="num">${qtyFmt(c.m.counted)}</td><td class="num ${c.first ? '' : tone(c.diff)}">${c.first ? '—' : qtyFmt(c.diff)}</td><td class="num">${c.first ? '—' : fmt(c.value)}</td></tr>`).join('')}</table>` : '', miss.length > 0)}`, m => {
+    m.querySelector('#settle')?.addEventListener('click', async () => {
+      const note = await promptModal({ title: 'تمت المحاسبة', label: 'ملاحظة (اختياري)، مثلاً: دفع 2.000', required: false, okText: 'سجّل' });
+      if (note === null) return;
+      const at = nowISO(), next = { ...(await db.get('shifts', id)), settled: { at, by: who(), note: note || null }, updatedAt: at };
+      await db.putMany([{ store: 'shifts', value: next }, logEvent('shift_settle', { id, name: s.userName, diffFils: s.diffFils, note })]);
+      closeModal(back); after?.(); toast('انسجلت المحاسبة');
+    });
+  });
+}
+
+/* ---------- alerts ----------
+   Owners: start and end of every shift, with its net sales. All movements: only the owner chosen under Accounts.
+   They come from the records the phones already share, so nothing leaves the shop's own cloud. */
+const allAlerts = () => boss() && Boolean(S.user.alertsAll);
+const SHIFT_EVENTS = ['shift_open', 'shift_close'];
+const seenKey = () => `hufhuf-seen-${S.user.id}`;
+async function alertFeed() {
+  if (!boss()) return [];
+  const ev = (await db.all('events')).filter(e => (allAlerts() ? e.type !== 'gift' : SHIFT_EVENTS.includes(e.type)))
+    .map(e => ({ id: e.id, at: e.at, by: e.userName, uid: e.userId, title: EVENT_NAME[e.type] ?? e.type, text: eventText(e) }));
+  if (allAlerts()) for (const s of await db.all('sales')) if (!s.legacy) ev.push({ id: s.id, at: s.at, by: s.userName, uid: s.userId, title: s.kind === 'gift' ? '🎁 هدية' : `🧾 بيع ${fmt(s.totalFils)}`, text: s.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ') });
+  return ev.sort((a, b) => b.at.localeCompare(a.at));
+}
+const plain = h => { const d = document.createElement('div'); d.innerHTML = h; return d.textContent; };
+let toldIds = null; // what this phone already knows about, so a record is announced once
+async function checkAlerts(quiet = false) {
+  if (!boss()) { S.unseen = 0; return; }
+  const feed = await alertFeed(), seen = kept(seenKey());
+  if (!seen) keep(seenKey(), nowISO());
+  S.unseen = feed.filter(a => a.at > (seen || nowISO()) && a.uid !== S.user.id).length;
+  const fresh = toldIds ? feed.filter(a => !toldIds.has(a.id) && a.uid !== S.user.id) : [];
+  toldIds = new Set(feed.map(a => a.id));
+  if (!quiet && fresh.length) {
+    const a = fresh[0], more = fresh.length > 1 ? ` (+${fresh.length - 1})` : '';
+    toast(`🔔 ${a.title}: ${a.by || ''} ${plain(a.text)}${more}`.slice(0, 140));
+    if (globalThis.Notification?.permission === 'granted') {
+      const reg = await navigator.serviceWorker?.getRegistration?.();
+      for (const x of fresh.slice(0, 5)) reg?.showNotification(`${x.title} · ${x.by || ''}`, { body: plain(x.text), icon: 'icon.svg', tag: x.id }).catch(() => {});
+    }
+  }
+  renderStrip();
+}
+async function adminAlerts(body) {
+  const feed = await alertFeed(), seen = kept(seenKey()) || '', N = globalThis.Notification;
+  keep(seenKey(), nowISO()); S.unseen = 0; renderStrip();
+  body.innerHTML = `<p class="muted">${allAlerts() ? 'كل الحركات من كل الحسابات.' : 'بداية ونهاية كل شفت مع صافي المبيعات.'} بتوصل والتطبيق مفتوح، وإذا كان مسكّر بتلاقيها هون لما تفتحه.</p>
+    ${N && N.permission === 'default' ? '<button class="btn-primary btn-big" id="perm">🔔 فعّل الإشعارات على هالتلفون</button>' : N?.permission === 'denied' ? '<p class="alert">الإشعارات مسكّرة لهالتطبيق من إعدادات التلفون.</p>' : ''}
+    <div class="list">${feed.slice(0, 200).map(a => `<div class="item" ${a.at > seen && a.uid !== S.user.id ? 'style="border-color:var(--good)"' : ''}><div class="row"><b>${a.title}</b><span class="muted" style="text-align:end;font-size:.8rem">${dtm(a.at)}</span></div>
+      <div style="font-size:.88rem"><b>${esc(a.by || '—')}</b>${a.text ? ' · ' + a.text : ''}</div></div>`).join('') || '<p class="muted">لسا ما في تنبيهات</p>'}</div>`;
+  body.querySelector('#perm')?.addEventListener('click', async () => { await N.requestPermission(); adminAlerts(body); });
+}
+
+/* ---------- task board: what is missing or looks wrong, worked out from the data itself ----------
+   Nobody ticks a task off: it disappears by itself once the number is entered. */
+async function findTasks() {
+  const [lv, sales, voids, shifts, moves] = await Promise.all([stockLevels(), db.all('sales'), db.all('voids'), db.all('shifts'), db.all('stock_moves')]);
+  const dead = new Set(voids.map(v => v.saleId)), sold = new Map(), out = [], ago = h => new Date(Date.now() - h * 3600e3).toISOString();
+  for (const s of sales) if (!dead.has(s.id)) for (const l of s.lines) if (l.sku) sold.set(l.sku, (sold.get(l.sku) || 0) + l.qty);
+  const hot = (a, b) => (sold.get(b.sku) || 0) - (sold.get(a.sku) || 0);
+  const goods = S.products.filter(p => visible(p) && !p.price_presets), stocked = S.products.filter(p => (visible(p) || p.status === 'supply') && !p.price_presets && !isHotDrink(p));
+  const item = f => p => ({ sku: p.sku, name: p.name, info: f?.(p) || '' });
+  const add = (icon, title, how, rows, go) => { if (rows.length) out.push({ icon, title, how, rows, go }); };
+  add('🔴', 'أصناف بدون سعر بيع', 'اكبس على الصنف واكتب سعره', goods.filter(p => p.price_fils == null).map(item()), 'product');
+  add('🔴', 'مخزونها بالسالب', 'انباع منها أكثر من المسجّل: ناقص فاتورة شراء أو جرد', stocked.filter(p => (lv.get(p.sku)?.qty ?? 0) < 0 && lv.get(p.sku)?.known).map(item(p => qtyFmt(+lv.get(p.sku).qty.toFixed(3)))), 'stock');
+  add('🟠', 'بتنباع وعددها مش مسجّل', 'اعمللها جرد، أو سجّل فاتورة شرائها', stocked.filter(p => sold.has(p.sku) && !lv.get(p.sku)?.known).sort(hot).map(item(p => `انباع ${qtyFmt(sold.get(p.sku))}`)), 'stock');
+  add('🟠', 'أصناف بدون كلفة', 'سجّل شراءها أو اكتب الكلفة، عشان الربح ينحسب صح', stocked.filter(p => p.cost_fils == null && (sold.has(p.sku) || lv.get(p.sku)?.known)).sort(hot).map(item()), 'product');
+  const drinks = S.products.filter(p => isHotDrink(p) && visible(p) && drinkCost(p).total == null);
+  add('🟠', 'مشروبات ساخنة كلفتها مش كاملة', 'لازم شراء المادة مسجّل كـ "مواد للقهوة"، وعدد الكاسات من ⚙️ المحل', drinks.map(item()), boss() ? 'shop' : null);
+  const day = ago(24), lastTob = moves.filter(m => m.reason === 'count' && S.products.find(p => p.sku === m.sku)?.category === 'tobacco').map(m => m.at).sort().pop();
+  if (!lastTob || lastTob < day) add('🟠', 'جرد الدخان', 'المفروض كل يوم مع آخر الشفت', [{ name: lastTob ? `آخر جرد ${dtm(lastTob)}` : 'لسا ما انعمل', info: '' }], 'stock');
+  add('🟠', 'فروقات جرد كبيرة (آخر 3 أيام)', 'عدّوها كمان مرة قبل ما تعتمدوها', countRows(moves, m => m.at > ago(72) && (boss() || byMe(m))).filter(c => !c.first && Math.abs(c.diff) >= 5).map(c => ({ sku: c.m.sku, name: c.name, info: `المفروض ${qtyFmt(c.was)}، انعدّ ${qtyFmt(c.m.counted)}` })), 'stock');
+  add('🔴', 'شفت مفتوح من زمان', 'سكّروه وعدّوا الدرج', shifts.filter(s => !s.closedAt && s.openedAt < ago(16) && seesShift(s)).map(s => ({ name: s.userName, info: dtm(s.openedAt) })), 'shifts');
+  add('🟡', 'أسعار بدها تأكيد', 'افتح الصنف، تأكد من السعر، وخلي الحالة "مؤكد"', S.products.filter(p => p.status === 'review_variant_price').map(item(p => (p.price_fils != null ? fmt(p.price_fils) : ''))), 'product');
+  add('🟡', 'أصناف بدون باركود', 'امسحه من شاشة الصنف', stocked.filter(p => p.status !== 'supply' && p.category !== 'tobacco_loose' && !codesOf(p).length).sort(hot).map(item()), 'product');
+  if (boss()) {
+    add('🔴', 'سعر البيع أقل من الكلفة أو مثلها', 'راجع الكلفة أو السعر', goods.filter(p => !isHotDrink(p) && p.cost_fils > 0 && p.price_fils != null && p.price_fils <= p.cost_fils).map(item(p => `كلفة ${fmt(p.cost_fils)} · بيع ${fmt(p.price_fils)}`)), 'product');
+    add('🔴', 'شفتات فيها نقص بالدرج', 'افتح الشفت واكبس "تمت المحاسبة" لما تخلص', shifts.filter(s => s.closedAt && s.diffFils < 0 && !s.settled).sort((a, b) => b.closedAt.localeCompare(a.closedAt)).map(s => ({ shift: s.id, name: `${s.userName} · ${dtm(s.openedAt)}`, info: fmt(s.diffFils) })), 'shift');
+    const set = [!S.users.some(u => u.active && u.alertsAll) && 'اختار مين بيوصله كل الحركات', !S.users.some(u => u.active && u.askName) && 'اختار الحساب المشترك اللي بيكتب اسمه ببداية الشفت'].filter(Boolean);
+    add('🟠', 'إعداد الحسابات', 'من شاشة الحسابات، مرة وحدة', set.map(name => ({ name, info: '' })), 'users');
+  }
+  return out;
+}
+async function adminTasks(body) {
+  body.innerHTML = '<p class="muted">عم نفحص…</p>';
+  const tasks = await findTasks(); S.tasks = tasks.length; renderStrip();
+  body.innerHTML = `<p class="muted">اللي ناقص أو شكله غلط. المهمة بتختفي لحالها لما تتصلّح. 🔴 مهم، 🟠 ناقص، 🟡 للتأكيد.</p>
+    <div class="list">${tasks.map((t, i) => `<details class="item" data-task="${i}"><summary>${t.icon} <b>${t.title}</b> <span class="badge num">${t.rows.length}</span></summary>
+      <p class="muted" style="font-size:.85rem">${t.how}</p>${t.rows.slice(0, 150).map((r, j) => `<button type="button" class="btn-ghost row" data-r="${j}" style="width:100%;text-align:start"><span>${esc(r.name)}</span><span class="num muted" style="flex:none">${esc(r.info)}</span></button>`).join('')}</details>`).join('') || '<p class="alert" style="border-color:var(--good)">✅ كل شي مزبوط، ما في إشي ناقص.</p>'}</div>`;
+  body.querySelector('.list').addEventListener('click', e => {
+    const b = e.target.closest('[data-r]'); if (!b) return;
+    const t = tasks[+b.closest('[data-task]').dataset.task], r = t.rows[+b.dataset.r], again = () => adminTasks(body);
+    if (t.go === 'product') editProduct(S.products.find(p => p.sku === r.sku), again);
+    else if (t.go === 'shift') shiftDetail(r.shift, again);
+    else if (t.go) openAdmin(t.go, t.go === 'stock' && r.sku ? r.name : undefined);
+  });
+}
+// The row under the top bar: tasks for everyone, alerts for owners.
+function renderStrip() {
+  const el = $('#strip'); if (!el || !S.user) return;
+  el.innerHTML = `<button data-act="tasks">📋 المهام${S.tasks ? ` <b class="num">${S.tasks}</b>` : ''}</button><button data-act="count">📦 الجرد</button><button data-act="shifts">🗓️ الشفتات</button>${boss() ? `<button data-act="alerts">🔔 تنبيهات${S.unseen ? ` <b class="num">${S.unseen}</b>` : ''}</button>` : ''}`;
+}
+let boardTimer = null;
+function refreshBoard() { // after every change; waits a moment so selling is never slowed down
+  clearTimeout(boardTimer);
+  boardTimer = setTimeout(async () => { if (S.screen !== 'pos') return; try { S.tasks = (await findTasks()).length; renderStrip(); } catch { /* next time */ } }, 1200);
+}
+
+/* ---------- where the business stands: what it owns now against the money put in ---------- */
+async function positionCard(box) {
+  const lv = await stockLevels(), pos = SHOP.position || {};
+  let stock = 0, noCost = 0, unknown = 0;
+  for (const p of S.products) {
+    const r = lv.get(p.sku); if (isHotDrink(p) || p.price_presets || !(visible(p) || p.status === 'supply')) continue;
+    if (!r?.known) { unknown++; continue; }
+    if (r.qty > 0) { if (p.cost_fils == null) noCost++; else stock += r.qty * p.cost_fils; }
+  }
+  stock = Math.round(stock);
+  const debts = (await Promise.all(S.customers.map(c => customerBalance(c.id)))).reduce((a, b) => a + b, 0);
+  const has = pos.capitalFils != null && pos.cashFils != null, net = has ? pos.cashFils + stock + debts - (pos.duesFils || 0) - pos.capitalFils : null;
+  box.innerHTML = `<details class="item" ${has ? '' : 'open'}><summary><b>💼 وضع هُفهف</b> ${has ? unknown || noCost ? '<span class="muted">مش نهائي: بده جرد كامل</span>' : `<b class="num ${tone(net)}">${net >= 0 ? 'ربح' : 'خسارة'} ${fmt(Math.abs(net))}</b>` : '<span class="muted">عبّي رقمين وبينحسب</span>'}</summary>
+    <form><div class="row"><div><label>اللي اندفع من جيوبكم (دينار)</label><input name="cap" inputmode="decimal" class="num" value="${pos.capitalFils != null ? fmt(pos.capitalFils) : ''}" autocomplete="off"></div>
+      <div><label>الكاش والكليك معكم هلأ</label><input name="cash" inputmode="decimal" class="num" value="${pos.cashFils != null ? fmt(pos.cashFils) : ''}" autocomplete="off"></div></div>
+      <label>عليكم وما اندفع (إيجار، مورّد)</label><input name="dues" inputmode="decimal" class="num" value="${pos.duesFils ? fmt(pos.duesFils) : ''}" autocomplete="off">
+      <button class="btn-primary btn-big" style="margin-top:8px">احسب</button></form>
+    <div class="kv" style="margin-top:8px"><span>كاش وكليك</span><span class="num">${pos.cashFils != null ? fmt(pos.cashFils) : '—'}</span><span>بضاعة بالمخزون (بالكلفة)</span><span class="num">${fmt(stock)}</span>
+      ${debts ? `<span>ديون إلكم</span><span class="num">${fmt(debts)}</span>` : ''}${pos.duesFils ? `<span>عليكم</span><span class="num">-${fmt(pos.duesFils)}</span>` : ''}<span>اللي اندفع من جيوبكم</span><span class="num">${pos.capitalFils != null ? '-' + fmt(pos.capitalFils) : '—'}</span></div>
+    ${has && (unknown || noCost) ? `<p>الحساب بالموجود حالياً: <b class="num">${fmt(net)}</b></p>` : ''}
+    ${pos.at ? `<p class="muted" style="font-size:.8rem">الكاش مكتوب ${dtm(pos.at)}. حدّثه قبل ما تعتمد على الرقم.</p>` : ''}
+    ${unknown || noCost ? `<p class="alert">الرقم أقل من الحقيقة: ${[unknown && `${unknown} صنف عدده مش مسجّل`, noCost && `${noCost} صنف بدون كلفة`].filter(Boolean).join('، و')}.</p>` : ''}</details>`;
+  box.querySelector('form').addEventListener('submit', async e => {
+    const f = e.target, v = k => (f[k].value.trim() === '' ? null : parseJOD(f[k].value)), cap = v('cap'), cash = v('cash'), dues = v('dues');
+    if (cap === null || cash === null) { toast('اكتب المبلغين بالدينار', true); return; }
+    const next = { ...SHOP, position: { capitalFils: cap, cashFils: cash, duesFils: dues || 0, at: nowISO() } };
+    await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }]); SHOP = next; await positionCard(box); box.querySelector('details').open = true;
+  });
+}
+
+/* ---------- count sheet as an Excel file: always today's items, sections and expected numbers ---------- */
+async function exportCount(counts) {
+  const lv = await stockLevels(), rows = [['ورقة جرد هُفهف', dtm(nowISO()), who()], [], ['الباركود', 'الصنف', 'العدد المفروض', 'العدد الحقيقي', 'الفرق']], bold = new Set([0, 2]);
+  for (const g of countSections()) {
+    bold.add(rows.length); rows.push([g.name]);
+    for (const p of g.items) {
+      const r = lv.get(p.sku), n = rows.length + 1, typed = parseCount(counts?.get(p.sku)?.text);
+      rows.push([codesOf(p).join(' / '), p.name, r?.known ? +r.qty.toFixed(3) : null, typed ?? null, { f: `IF(OR(C${n}="",D${n}=""),"",D${n}-C${n})`, v: r?.known && typed != null ? +(typed - r.qty).toFixed(3) : '' }]);
+    }
+  }
+  const name = `hufhuf-jard-${dayOf(nowISO())}.xlsx`, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const blob = new Blob([writeSheet('الجرد', rows, { widths: [24, 34, 15, 15, 10], bold, head: 3 })], { type }), file = new File([blob], name, { type });
+  if (IS_IOS && navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+  download(name, blob, type); toast('نزل ملف الجرد');
+}
+const canCount = p => !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !isHotDrink(p);
+function countSections(list = S.products.filter(canCount)) {
+  const g = pickCats().map(c => ({ id: c.id, name: c.name, items: list.filter(p => p.status !== 'supply' && p.category === c.id) }));
+  const known = new Set(g.map(x => x.id)); g.find(x => x.id === 'other').items.push(...list.filter(p => p.status !== 'supply' && !known.has(p.category)));
+  g.push({ id: 'supply', name: 'مواد للقهوة', items: list.filter(p => p.status === 'supply') });
+  return g.filter(x => x.items.length);
+}
+
 /* ---------- who did what (change log) ---------- */
 const EVENT_NAME = {
-  shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
+  shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', expense_void: 'إلغاء مصروف', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
   product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل',
   legacy_import: '📥 أرقام الأيام الأولى', shop_settings: '⚙️ إعدادات المحل', category_edit: '🗂️ تعديل قسم', category_move: '🗂️ نقل أصناف', user_add: 'حساب جديد', user_pin_change: 'تغيير رقم سري',
@@ -2076,12 +2363,15 @@ function eventText(e) {
     case 'product_edit': case 'product_add': return `${nm(d.sku)}${d.from === 'stock_count' ? ' (من الجرد)' : ''}: ${[ch(d.before, d.after, 'barcode') && 'باركود ' + ch(d.before, d.after, 'barcode'), ch(d.before, d.after, 'price_fils', money) && 'سعر ' + ch(d.before, d.after, 'price_fils', money), ch(d.before, d.after, 'cost_fils', money) && 'تكلفة ' + ch(d.before, d.after, 'cost_fils', money)].filter(Boolean).join('، ') || (d.after ? `سعر ${money(d.after.price_fils)}${d.after.barcode ? '، باركود ' + esc(d.after.barcode) : ''}` : '')}`;
     case 'barcode_link': return `${nm(d.sku)}: ${esc(d.barcode)}${d.extra ? ' (باركود ثاني)' : ''}${d.previous ? ` (كان ${esc(d.previous)})` : ''}`;
     case 'stock_count': return (d.items || []).map(i => `${nm(i.sku)} = ${qtyFmt(i.counted)}`).join('، ');
-    case 'purchase': return `${fmt(d.totalFils)} ${PAID_NAME[d.paidFrom] ?? ''}`;
+    case 'purchase': return `${d.supplier ? esc(d.supplier) + ' ' : ''}${fmt(d.totalFils)} ${PAID_NAME[d.paidFrom] ?? ''}`;
     case 'expense': return `${fmt(d.amountFils)} ${EXPENSE_KINDS.find(k => k[0] === d.kind)?.[1] ?? ''}`;
     case 'void': return `فاتورة ${d.no ?? ''} بقيمة ${fmt(d.totalFils)}: ${esc(d.reason ?? '')}`;
     case 'gift': return fmt(d.value ?? 0);
     case 'shift_open': return `فكة ${fmt(d.openingFils ?? 0)}`;
-    case 'shift_close': return `المفروض ${fmt(d.expectedFils ?? 0)}، انعدّ ${fmt(d.countedFils ?? 0)}، الفرق ${fmt(d.diffFils ?? 0)}`;
+    case 'shift_settle': return `شفت ${esc(d.name)}${d.note ? ': ' + esc(d.note) : ''}`;
+    case 'user_flag': return `${esc(d.name)}: ${esc(d.what)}`;
+    case 'login': return '';
+    case 'shift_close': return `${d.netFils != null ? `شفت ${esc(d.person)} · <b>صافي المبيعات ${fmt(d.netFils)}</b> · ` : ''}المفروض ${fmt(d.expectedFils ?? 0)}، انعدّ ${fmt(d.countedFils ?? 0)}، الفرق ${fmt(d.diffFils ?? 0)}`;
     case 'category_edit': return `${{ add: 'زاد', rename: 'غيّر اسم', remove: 'شال' }[d.what] ?? ''} ${d.before ? `${esc(d.before)} ← ` : ''}${esc(d.name)}`;
     case 'category_move': return (d.items || []).map(i => `${nm(i.sku)}: ${esc(catName(i.from))} ← ${esc(catName(i.to))}`).join('، ');
     case 'restore_from_log': return `${(d.items || []).length} صنف`;
@@ -2104,14 +2394,15 @@ async function adminLog(body) {
 }
 
 /* ---------- admin (owner) ---------- */
-function openAdmin(tab = 'perf', focus) {
+const OWNER_TABS = ['perf', 'alerts', 'log', 'users', 'shop', 'cloud', 'backup'];
+function openAdmin(tab = boss() ? 'perf' : 'tasks', focus) {
   const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
     <div class="seg" id="atabs">
-      <button data-t="perf">📊 الأداء والربح</button><button data-t="stock">📦 المخزون</button><button data-t="log">📜 مين عمل شو</button>
-      <button data-t="users">الحسابات</button><button data-t="products">الأصناف والأسعار</button><button data-t="cats">🗂️ الأقسام</button>
-      <button data-t="shop">المحل</button><button data-t="customers">الدين</button><button data-t="cloud">☁️ الحفظ السحابي</button><button data-t="backup">نسخة احتياطية</button>
+      ${[['perf', '📊 الأداء والربح'], ['tasks', '📋 المهام'], ['shifts', '🗓️ الشفتات'], ['stock', '📦 الجرد والمخزون'], ['alerts', '🔔 التنبيهات'], ['log', '📜 مين عمل شو'], ['products', 'الأصناف والأسعار'], ['cats', '🗂️ الأقسام'],
+        ['customers', 'الدين'], ['users', 'الحسابات'], ['shop', 'المحل'], ['cloud', '☁️ الحفظ السحابي'], ['backup', 'نسخة احتياطية']].filter(([t]) => boss() || !OWNER_TABS.includes(t)).map(([t, n]) => `<button data-t="${t}">${n}</button>`).join('')}
     </div><div id="abody"></div>`, (m, back0) => {
     const show = async t => {
+      if (!boss() && OWNER_TABS.includes(t)) t = 'tasks';
       tab = t; back0._onScan = null;
       const body = document.createElement('div'); m.querySelector('#abody').replaceChildren(body);
       m.querySelectorAll('[data-t]').forEach(b => b.setAttribute('aria-pressed', b.dataset.t === t));
@@ -2122,13 +2413,17 @@ function openAdmin(tab = 'perf', focus) {
       if (t === 'customers') adminCustomers(body);
       if (t === 'backup') adminBackup(body);
       if (t === 'cloud') adminCloud(body);
-      if (t === 'stock') adminStock(body);
+      if (t === 'tasks') adminTasks(body);
+      if (t === 'shifts') adminShifts(body);
+      if (t === 'alerts') adminAlerts(body);
+      if (t === 'stock') adminStock(body, focus);
       if (t === 'perf') adminPerf(body, focus); focus = undefined;
       if (t === 'log') adminLog(body);
     };
     m.querySelector('#atabs').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (b) show(b.dataset.t); });
     show(tab);
   });
+  back._onClose = refreshBoard;
   return back;
 }
 
@@ -2282,7 +2577,7 @@ async function restoreFromLog() {
 
 function adminProducts(body) {
   let filter = 'all';
-  body.innerHTML = `<button class="btn-big" id="rlog" style="margin-bottom:8px">♻️ رجّع الباركودات والأسعار من السجل</button>
+  body.innerHTML = `<button class="btn-big" id="rlog" ${boss() ? '' : 'hidden'} style="margin-bottom:8px">♻️ رجّع الباركودات والأسعار من السجل</button>
     <div class="row"><input id="aq" type="search" placeholder="ابحث" autocomplete="off"><button class="btn-primary" id="newp" style="flex:none">+ صنف</button></div>
     <div class="seg" id="af" style="margin-top:8px">
       <button data-f="all" aria-pressed="true">الكل</button><button data-f="review">سعر بحاجة مراجعة</button>
@@ -2321,7 +2616,7 @@ function editProduct(p, after) {
       <label>الاسم</label><input name="name" value="${esc(p?.name)}" autocomplete="off"><div data-like></div>
       <label>التصنيف</label><select name="category">${catOptions(p?.category)}</select>
       ${p?.price_presets ? '<p class="muted">سعر متغير: 0.050 / 0.100 / هدية</p>' : `<label>السعر (دينار)</label><input name="price" inputmode="decimal" class="num" value="${p?.price_fils != null ? fmt(p.price_fils) : ''}" autocomplete="off">`}
-      <label>التكلفة للحبة (دينار، اختياري، بتشوفها إنت بس)</label><input name="cost" inputmode="decimal" class="num" value="${p?.cost_fils != null ? fmt(p.cost_fils) : ''}" placeholder="بتنحسب لحالها من المشتريات" autocomplete="off">
+      ${!boss() && p?.cost_fils != null ? '' : '<label>التكلفة للحبة (دينار، اختياري)</label>'}<input ${!boss() && p?.cost_fils != null ? 'hidden' : ''} name="cost" inputmode="decimal" class="num" value="${boss() && p?.cost_fils != null ? fmt(p.cost_fils) : ''}" placeholder="بتنحسب لحالها من المشتريات" autocomplete="off">
       <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="byw" ${p?.by_weight ? 'checked' : ''} style="width:auto"> بينباع بالوزن (السعر والتكلفة للكيلو)</label>
       <label>الباركود (امسحه وهو بهذا الحقل)</label>
       <div class="row"><input name="barcode" data-scan-target class="num" value="${esc(p?.barcode)}" autocomplete="off"><button type="button" id="cam" style="flex:none">📷</button></div>
@@ -2351,7 +2646,8 @@ function editProduct(p, after) {
       let price = p?.price_fils ?? null;
       if (!p?.price_presets && !(form.price.value.trim() === '' && (form.elements.status.value === 'supply' || (p && p.price_fils == null)))) { price = parseJOD(form.price.value); if (price === null) return say('السعر مش صحيح، مثلاً 0.350'); }
       let cost = p?.cost_fils ?? null;
-      if (form.cost.value.trim()) { cost = parseCost(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
+      if (!boss() && p?.cost_fils != null) cost = p.cost_fils; // hidden from this account, so left as it is
+      else if (form.cost.value.trim()) { cost = parseCost(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
       const barcode = cleanCode(form.barcode.value) || null;
       for (const c of [barcode, ...more].filter(Boolean)) { const clash = byCode(c, S.products.filter(x => x.sku !== p?.sku)); if (clash) return say(`الباركود ${c} مربوط بـ ${clash.name}.`, isNew ? clash : null); }
       btn.disabled = true;
@@ -2383,15 +2679,16 @@ const activeOwners = () => S.users.filter(u => u.role === 'owner' && u.active);
 function adminUsers(body) {
   const me = S.user;
   const sorted = [...S.users].sort((a, b) => (b.id === me.id) - (a.id === me.id) || (a.role === 'owner' ? -1 : 1));
-  body.innerHTML = `<p class="muted">كل حساب إله اسم ورقم سري وصلاحية. المالك بيقدر يعدّل كل إشي بالمحل.</p>
+  body.innerHTML = `<p class="muted">كل حساب إله اسم ورقم سري وصلاحية. الكاشير بيعمل كل الشغل، بس ما بيشوف الكلفة ولا الأرباح ولا شفتات غيره. حساب مش لازم: اكبس إيقاف، ومعلوماته القديمة بتضل.</p>
     <div class="list">${sorted.map(u => {
       const lastOwner = u.role === 'owner' && u.active && activeOwners().length === 1;
       return `<div class="item">
       <div class="row"><b>${esc(u.name)}${u.id === me.id ? ' <span class="badge">حسابي</span>' : ''}</b>
-        <span class="muted">${ROLE_NAME[u.role]}${u.active ? '' : ' · موقوف'}</span></div>
+        <span class="muted">${ROLE_NAME[u.role]}${u.active ? '' : ' · موقوف'}${u.alertsAll ? ' · 🔔 كل الحركات' : ''}${u.askName ? ' · مشترك' : ''}</span></div>
       <div class="row" style="margin-top:8px;flex-wrap:wrap">
         <button data-rename="${u.id}">تغيير الاسم</button>
         <button data-pin="${u.id}">تغيير الرقم السري</button>
+        ${u.role === 'owner' ? `<button data-all="${u.id}" aria-pressed="${Boolean(u.alertsAll)}">🔔 كل الحركات${u.alertsAll ? ' ✓' : ''}</button>` : `<button data-ask="${u.id}" aria-pressed="${Boolean(u.askName)}">✍️ حساب مشترك: بيكتب اسمه${u.askName ? ' ✓' : ''}</button>`}
         <button data-role="${u.id}" ${lastOwner ? 'disabled title="لازم يضل مالك واحد على الأقل"' : ''}>${u.role === 'owner' ? 'خليه كاشير' : 'خليه مالك'}</button>
         ${u.id !== me.id ? `<button data-toggle="${u.id}" ${lastOwner ? 'disabled' : ''}>${u.active ? 'إيقاف' : 'تفعيل'}</button>` : ''}
       </div></div>`;
@@ -2410,15 +2707,23 @@ function adminUsers(body) {
     await reload(); adminUsers(body); toast('انضاف');
   });
   body.querySelector('.list').addEventListener('click', async e => {
+    const al = e.target.closest('[data-all]'), ask = e.target.closest('[data-ask]');
+    if (al || ask) {
+      const u = S.users.find(x => x.id === (al || ask).dataset[al ? 'all' : 'ask']), k = al ? 'alertsAll' : 'askName', on = !u[k], at = nowISO();
+      // All movements go to one owner only: choosing one takes it from the other.
+      const ops = [{ store: 'users', value: { ...u, [k]: on, updatedAt: at } }, ...(al && on ? S.users.filter(x => x.id !== u.id && x.alertsAll).map(x => ({ store: 'users', value: { ...x, alertsAll: false, updatedAt: at } })) : [])];
+      await db.putMany([...ops, logEvent('user_flag', { name: u.name, what: `${al ? 'تنبيهات كل الحركات' : 'حساب مشترك'}: ${on ? 'نعم' : 'لا'}` })]);
+      await reload(); S.user = S.users.find(x => x.id === S.user.id) || S.user; toldIds = null; checkAlerts(true); adminUsers(body); toast('انحفظ'); return;
+    }
     const rn = e.target.closest('[data-rename]');
     if (rn) {
       const u = S.users.find(x => x.id === rn.dataset.rename);
       const name = await promptModal({ title: 'تغيير الاسم', label: `الاسم الحالي: ${u.name}`, value: u.name });
       if (!name || name === u.name) return;
-      const updated = { ...u, name };
+      const updated = { ...u, name, updatedAt: nowISO() };
       const writes = [{ store: 'users', value: updated }, logEvent('user_rename', { from: u.name, to: name })];
       // Past invoices keep the name they were made under; only the open shift follows the new name.
-      if (S.shift?.userId === u.id) { S.shift = { ...S.shift, userName: name }; writes.push({ store: 'shifts', value: S.shift }); }
+      if (S.shift?.userId === u.id && !u.askName) { S.shift = { ...S.shift, userName: name }; writes.push({ store: 'shifts', value: S.shift }); }
       await db.putMany(writes);
       if (S.user?.id === u.id) S.user = updated;
       await reload(); adminUsers(body); toast('تغيّر الاسم');
@@ -2429,9 +2734,9 @@ function adminUsers(body) {
       const u = S.users.find(x => x.id === rl.dataset.role);
       const role = u.role === 'owner' ? 'cashier' : 'owner';
       if (u.role === 'owner' && activeOwners().length === 1) { toast('لازم يضل مالك واحد على الأقل', true); return; }
-      const msg = role === 'owner' ? `${esc(u.name)} رح يصير إله صلاحية كاملة: أسعار، حسابات، دين، نسخ احتياطية.` : `${esc(u.name)} رح يصير كاشير وبيحتاج رقم مالك للأشياء الحساسة.`;
+      const msg = role === 'owner' ? `${esc(u.name)} رح يصير إله صلاحية كاملة: أسعار، حسابات، دين، نسخ احتياطية.` : `${esc(u.name)} رح يصير كاشير وما بيشوف الكلفة ولا الأرباح.`;
       if (!(await confirmModal('تغيير الصلاحية', msg, 'تأكيد'))) return;
-      const updated = { ...u, role };
+      const updated = { ...u, role, ...(role === 'owner' ? { askName: false } : { alertsAll: false }), updatedAt: nowISO() };
       await db.putMany([{ store: 'users', value: updated }, logEvent('user_role', { name: u.name, role })]);
       if (S.user?.id === u.id) S.user = updated;
       await reload(); adminUsers(body); toast('تغيّرت الصلاحية');
@@ -2441,7 +2746,7 @@ function adminUsers(body) {
     if (tg) {
       const u = S.users.find(x => x.id === tg.dataset.toggle);
       if (u.role === 'owner' && u.active && activeOwners().length === 1) { toast('لازم يضل مالك واحد على الأقل', true); return; }
-      await db.putMany([{ store: 'users', value: { ...u, active: !u.active } }, logEvent('user_toggle', { name: u.name, active: !u.active })]);
+      await db.putMany([{ store: 'users', value: { ...u, active: !u.active, updatedAt: nowISO() } }, logEvent('user_toggle', { name: u.name, active: !u.active })]);
       await reload(); adminUsers(body); return;
     }
     const pb = e.target.closest('[data-pin]');
@@ -2451,7 +2756,7 @@ function adminUsers(body) {
       if (!pin) return;
       if (!/^[0-9]{4,8}$/.test(pin)) { toast('الرقم لازم يكون 4 إلى 8 أرقام', true); return; }
       const salt = uuid();
-      await db.putMany([{ store: 'users', value: { ...u, salt, pinHash: await hashPin(salt, pin) } }, logEvent('user_pin_change', { name: u.name })]);
+      await db.putMany([{ store: 'users', value: { ...u, salt, pinHash: await hashPin(salt, pin), updatedAt: nowISO() } }, logEvent('user_pin_change', { name: u.name })]);
       await reload(); toast('تغيّر الرقم');
     }
   });
@@ -2495,7 +2800,7 @@ async function adminCustomers(body) {
     if (fils > bal) { toast('المبلغ أكبر من الدين', true); return; }
     const method = await chooseModal(`تحصيل ${fmt(fils)} د.أ`, [['cash', 'كاش (للدرج)'], ['cliq', 'كليك']]);
     if (!method) return;
-    const col = { id: uuid(), shiftId: S.shift.id, customerId: c.id, customerName: c.name, fils, method, at: nowISO(), userId: S.user.id, userName: S.user.name };
+    const col = { id: uuid(), shiftId: S.shift.id, customerId: c.id, customerName: c.name, fils, method, at: nowISO(), userId: S.user.id, userName: who() };
     await db.putMany([{ store: 'collections', value: col }, logEvent('collection', { customer: c.name, fils, method })]);
     toast(`انسجل تحصيل ${fmt(fils)} (${METHOD_NAME[method]})`);
     adminCustomers(body);

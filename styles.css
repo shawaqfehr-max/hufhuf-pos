@@ -54,7 +54,7 @@ h1, h2, h3 { margin: 0 0 8px; }
 .keypad button { min-height: 58px; font-size: 1.4rem; font-weight: 600; }
 
 /* POS layout */
-.pos { display: grid; grid-template-rows: auto 1fr; grid-template-columns: minmax(0, 1fr); height: 100dvh; }
+.pos { display: grid; grid-template-rows: auto auto 1fr; grid-template-columns: minmax(0, 1fr); height: 100dvh; }
 .searchbar input { min-width: 0; }
 .topbar { min-width: 0; overflow-x: auto; }
 .topbar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--bean); color: #fff; }
@@ -164,3 +164,7 @@ video.scan { display: block; width: 100%; border-radius: var(--radius); backgrou
 
 #upd { position: fixed; inset-inline: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 5; background: var(--bean); color: #fff; min-height: 48px; }
 .scan-wrap[hidden] { display: none; }
+/* tasks, count, shifts, alerts: one row under the top bar */
+.strip { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; background: var(--cream); border-bottom: 1px solid var(--line); }
+.strip button { flex: 1 0 auto; min-height: 36px; padding: 0 8px; font-size: .85rem; white-space: nowrap; }
+.strip b { background: #a33; color: #fff; border-radius: 999px; padding: 1px 7px; font-size: .75rem; }
