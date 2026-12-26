@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 30; // same number as VERSION in sw.js
+const APP_V = 31; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -391,13 +391,21 @@ function renderLogin() {
     const u = S.users.find(x => x.id === sel);
     if (!u) { toast('اختار اسمك أول', true); return; }
     if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }
-    S.user = u; S.person = null;
-    // The shared account: is this the same person whose shift is still open?
-    if (u.askName && S.shift?.userId === u.id && (await chooseModal(`في شفت مفتوح باسم ${S.shift.userName}`, [['me', `أنا ${S.shift.userName}`], ['other', 'أنا شخص ثاني']])) === 'me') S.person = S.shift.userName;
+    // The shared account: who is it now? Asked before anything opens, so every shift, sale and move carries a person's name.
+    let person = null;
+    if (u.askName) {
+      const open = S.shift?.userId === u.id ? S.shift.userName : null;
+      const pick = open ? await chooseModal(`في شفت مفتوح باسم ${open}`, [['me', `أنا ${open}`], ['other', 'أنا شخص ثاني']]) : 'other';
+      person = pick === 'me' ? open : pick ? await promptModal({ title: '✍️ شو اسمك؟', label: 'اكتب اسمك. الشفت وكل حركاتك بتنسجل باسمك.', okText: 'كمّل' }) : null;
+      person = person?.replace(/\s+/g, ' ') || null;
+      if (!person) { reset(); toast('لازم تكتب اسمك عشان تدخل', true); return; }
+    }
+    S.user = u; S.person = person;
     sync.setWho(who());
     await db.putMany([logEvent('login')]);
     S.unseen = 0; S.tasks = 0;
     renderPOS(); checkAlerts(true).catch(() => {}); refreshBoard();
+    if (u.askName && !S.shift) openShiftModal();
   }, false);
 }
 
@@ -413,13 +421,14 @@ async function openShiftModal(take = false) {
     const back = openModal(`<h2>${old ? 'استلام الشفت' : 'فتح شفت'} ${closeBtn}</h2>
       ${sync.account() ? '' : `<p class="alert">⚠️ هالجهاز مش مربوط بالسحابة، فالبيع رح يضل عليه بس وما بيوصل للمالك. الربط مرة وحدة للجهاز: افتح رابط الموظفين اللي بعته المالك (أو الإعدادات ← ☁️ الحفظ السحابي)، وبعدها كل شي بيترفع لحاله مع كل بيعة.</p>`}
       <form id="open">
-        ${S.user.askName ? '<label>شو اسمك؟</label><input name="person" autocomplete="off" autofocus>' : ''}
+        ${S.user.askName ? '<label>شو اسمك؟</label><input name="person" autocomplete="off">' : ''}
         <label>${old ? `عدّ الدرج: كم فيه هلأ؟ (بيسكّر شفت ${esc(old.userName)} وبيفتح شفتك بنفس الرقم)` : 'كم في الدرج هلأ؟ (فكة البداية)'}</label>
-        <input name="float" inputmode="decimal" class="num" placeholder="0.000" ${S.user.askName ? '' : 'autofocus'} autocomplete="off">
+        <input name="float" inputmode="decimal" class="num" placeholder="0.000" ${S.user.askName && !S.person ? '' : 'autofocus'} autocomplete="off">
         ${last && !old ? `<p class="muted">آخر إغلاق: ${esc(last.closedByName || last.userName)}، عدّ ${fmt(last.countedFils)} د.أ</p>` : ''}
         <p class="warn" hidden></p>
         <button class="btn-primary btn-big" style="margin-top:14px">${old ? 'استلم الشفت' : 'افتح الشفت'}</button>
       </form>`, m => {
+      const name = m.querySelector('[name=person]'); if (name) { name.value = S.person || ''; if (!S.person) setTimeout(() => name.focus(), 30); }
       m.querySelector('#open').addEventListener('submit', async e => {
         e.preventDefault();
         const say = t => { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = t; };
@@ -1185,7 +1194,7 @@ function closeShiftFlow(t) {
       };
       await db.putMany([{ store: 'shifts', value: closed }, closeEvent(closed)]);
       closeModal(back);
-      S.shift = null; S.cart = [];
+      S.shift = null; S.cart = []; S.person = null; // the next shift may be someone else's
       showClosed(closed);
     };
   });
