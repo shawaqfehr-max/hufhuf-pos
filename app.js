@@ -5,7 +5,7 @@ import * as db from './db.js';
 import { SEED_PRODUCTS } from './seed.js';
 import * as sync from './sync.js';
 import { find as findItems, norm } from './search.js';
-import { readPurchase, writeSheet } from './xlsx.js';
+import { readCount, readPurchase, writeSheet } from './xlsx.js';
 
 let SHOP = { name: 'هُفهف', cliq: '', footer: 'شكراً لزيارتكم' }; // owner can change these in Settings
 const brandName = () => esc(SHOP.name);
@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 34; // same number as VERSION in sw.js
+const APP_V = 35; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -229,6 +229,24 @@ async function tryPin(u, pin) {
   return n >= 5 ? 'الرقم غلط خمس مرات أو أكثر. استنى شوي وجرّب' : 'الرقم غلط';
 }
 // A saved barcode is changed only by the person who opened the shift, with their own password.
+// Every cancel or delete asks for the password of the account that is signed in, and stays in the change log.
+function askPin(title, body, okText = 'تأكيد') {
+  const u = S.users.find(x => x.id === S.user?.id && x.active);
+  if (!u) return Promise.resolve(false);
+  return new Promise(resolve => {
+    let yes = false;
+    const back = openModal(`<h2>🔒 ${esc(title)} ${closeBtn}</h2><p>${body}</p>
+      <form id="own"><label>كلمة سر ${esc(u.name)}${who() !== u.name ? ` (${esc(who())})` : ''}</label><input name="opin" type="password" inputmode="numeric" class="num" autocomplete="off" autofocus>
+      <p class="warn" hidden></p><button class="btn-bad btn-big" style="margin-top:12px;width:100%">${esc(okText)}</button></form>`, m => {
+      m.querySelector('#own').addEventListener('submit', async e => {
+        e.preventDefault(); const i = e.target.opin, wrong = await tryPin(u, i.value);
+        if (wrong) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = wrong; i.value = ''; i.focus(); return; }
+        yes = true; closeModal(back);
+      });
+    });
+    back._onClose = () => resolve(yes);
+  });
+}
 function askOpener(p) {
   const u = S.shift && S.users.find(x => x.id === S.shift.userId && x.active);
   if (!u) { toast('تغيير الباركود بده شفت مفتوح وكلمة سر اللي فتحه', true); return Promise.resolve(false); }
@@ -616,6 +634,7 @@ async function addByWeight(p) {
 
 function addProduct(p) {
   if (isLoose(p)) { addLoose(p); return; }
+  if (p.category === 'tobacco_loose' && p.price_fils != null) { addOldLoose(p); return; }
   if (p.by_weight) { addByWeight(p); return; }
   if (p.price_presets) {
     const back = openModal(`<h2>${esc(p.name)} ${closeBtn}</h2>
@@ -634,7 +653,19 @@ function addProduct(p) {
 /* ---------- loose cigarettes ----------
    A pack is opened from the stock: one pack less, 20 cigarettes more on that kind's own loose item.
    One cigarette has a price and two together have another; the cart puts pairs together by itself. */
-const PACK_STICKS = 20, LOOSE_ONE = 150, LOOSE_TWO = 250;
+const PACK_STICKS = 20;
+const brandOf = n => (/(^|\W)ld(\W|$)/i.test(n) ? 'ld' : /win/i.test(n) ? 'win' : /marl/i.test(n) ? 'marl' : /gold/i.test(n) ? 'gold' : n.trim().split(/\s+/)[0].toLowerCase());
+const LOOSE_SET = { ld: { one: 150, two: 250 }, win: { one: 200, two: null } }; // Radwan, 2026-12-27
+// "Winston فرط" and the like were made by hand and take nothing off the stock. They now sell from the pack that is really open.
+async function addOldLoose(p) {
+  const n = /سيجارتين/.test(p.name) ? 2 : 1, mine = () => S.products.filter(x => isLoose(x) && visible(x) && brandOf(x.name) === brandOf(p.name) && (S.loose.get(x.sku) || 0) - looseInCart(x.sku) >= n);
+  const open = mine();
+  const how = open.length === 1 ? open[0].sku : await chooseModal(open.length ? `${p.name}: من أي باكيت؟` : `${p.name}: ما في باكيت مفتوح`, [...open.map(x => [x.sku, `${x.name} (باقي ${qtyFmt(S.loose.get(x.sku) - looseInCart(x.sku))})`]), ['open', '🚬 افتح باكيت'], ['sell', 'بيع بدون خصم من المخزون']]);
+  if (!how) return;
+  if (how === 'sell') { addToCart(p); return; }
+  if (how === 'open') { openPackModal(p.name.replace(/فرط|طقة|طويل|عرض|سيجارتين/g, '').trim()); return; }
+  addLoose(S.products.find(x => x.sku === how), n);
+}
 const isLoose = p => Boolean(p?.open_from);
 async function countLoose() { // cigarettes left per kind, for the selling screen
   S.loose = new Map();
@@ -663,14 +694,33 @@ async function openPack(pack) {
   if (!pack || opening || !(await needShift())) return false;
   opening = true;
   try {
-    const left = (await stockLevels()).get(pack.sku);
-    if (!(await confirmModal('فتح باكيت للفرط', `<b>${esc(pack.name)}</b>: بينقص باكيت واحد، وبتزيد ${PACK_STICKS} سيجارة فرط.${!left?.known ? '<br>عدد الباكيتات مش مسجّل بالنظام، فاعملوله جرد.' : left.qty < 1 ? '<br><b>بالنظام ما ضل باكيتات من هالنوع.</b>' : `<br>المخزون: ${qtyFmt(left.qty)} باكيت.`}`, 'افتح الباكيت'))) return false;
+    const left = (await stockLevels()).get(pack.sku), set = LOOSE_SET[brandOf(pack.name)], had = await db.get('products', `${pack.sku}-F`);
+    const old = S.products.find(x => x.category === 'tobacco_loose' && !x.open_from && x.price_fils != null && !/سيجارتين/.test(x.name) && brandOf(x.name) === brandOf(pack.name));
+    const price = await new Promise(resolve => {
+      let out = null;
+      const now = had ? { one: had.price_fils, two: had.pair_fils || null } : set || { one: old?.price_fils ?? null, two: null };
+      const back = openModal(`<h2>فتح باكيت للفرط ${closeBtn}</h2><p><b>${esc(pack.name)}</b>: بينقص باكيت واحد، وبتزيد ${PACK_STICKS} سيجارة فرط.${!left?.known ? '<br>عدد الباكيتات مش مسجّل بالنظام، فاعملوله جرد.' : left.qty < 1 ? '<br><b>بالنظام ما ضل باكيتات من هالنوع.</b>' : `<br>المخزون: ${qtyFmt(left.qty)} باكيت.`}</p>
+        <form id="opf">${set ? `<p>السيجارة بـ <b class="num">${fmt(now.one)}</b>${now.two ? ` · الثنتين بـ <b class="num">${fmt(now.two)}</b>` : ''}</p>` : `<div class="row"><div><label>بكم السيجارة؟ (دينار)</label><input name="one" inputmode="decimal" class="num" value="${now.one != null ? fmt(now.one) : ''}" autocomplete="off" autofocus></div>
+          <div><label>الثنتين مع بعض (اختياري)</label><input name="two" inputmode="decimal" class="num" value="${now.two ? fmt(now.two) : ''}" autocomplete="off"></div></div>`}
+        <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px;width:100%" data-ok>افتح الباكيت</button></form>`, m => {
+        m.querySelector('#opf').addEventListener('submit', e => {
+          e.preventDefault(); const f = e.target, say = t => { const w = f.querySelector('.warn'); w.hidden = false; w.textContent = t; };
+          if (set) { out = now; closeModal(back); return; }
+          const one = parseJOD(f.one.value), two = f.two.value.trim() ? parseJOD(f.two.value) : null;
+          if (!one) return say('اكتب سعر السيجارة، مثلاً 0.250');
+          if (f.two.value.trim() && !(two > one)) return say('سعر الثنتين لازم يكون أكثر من سعر الوحدة');
+          out = { one, two }; closeModal(back);
+        });
+      });
+      back._onClose = () => resolve(out);
+    });
+    if (!price) return false;
     const at = nowISO(), id = uuid(), sku = `${pack.sku}-F`, was = await db.get('products', sku); // the same code on every phone, so one kind never gets two loose items
     const cost = pack.cost_fils != null ? Math.round(pack.cost_fils / PACK_STICKS) : was?.cost_fils ?? null, ops = [];
-    if (!was) ops.push({ store: 'products', value: { sku, name: `${pack.name} فرط`, category: 'tobacco_loose', department: 'tobacco', price_fils: LOOSE_ONE, pair_fils: LOOSE_TWO, cost_fils: cost, open_from: pack.sku, barcode: null, status: 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: at } });
-    else if (cost !== (was.cost_fils ?? null)) ops.push({ store: 'products', value: { ...was, cost_fils: cost, updatedAt: at } });
+    if (!was) ops.push({ store: 'products', value: { sku, name: `${pack.name} فرط`, category: 'tobacco_loose', department: 'tobacco', price_fils: price.one, pair_fils: price.two, cost_fils: cost, open_from: pack.sku, barcode: null, status: 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: at } });
+    else if (cost !== (was.cost_fils ?? null) || price.one !== was.price_fils || price.two !== (was.pair_fils ?? null)) ops.push({ store: 'products', value: { ...was, cost_fils: cost, price_fils: price.one, pair_fils: price.two, updatedAt: at } });
     const mv = (part, k, qty) => ({ store: 'stock_moves', value: { id: `${id}-${part}`, at, sku: k, qty, kind: 'opened', refId: id, shiftId: S.shift.id, userId: S.user.id, userName: who() } });
-    await db.putMany([...ops, mv('p', pack.sku, -1), mv('s', sku, PACK_STICKS), logEvent('pack_open', { open: id, sku: pack.sku, name: pack.name })]);
+    await db.putMany([...ops, mv('p', pack.sku, -1), mv('s', sku, PACK_STICKS), logEvent('pack_open', { open: id, sku: pack.sku, name: pack.name, one: price.one, two: price.two })]);
     await reload(); toast(`انفتح باكيت ${pack.name}: +${PACK_STICKS} سيجارة`); return true;
   } finally { opening = false; if (S.screen === 'pos') renderGrid(); }
 }
@@ -679,11 +729,11 @@ async function openedPacks(shiftId) {
   const ev = (await db.all('events')).filter(e => e.shiftId === shiftId), back = new Set(ev.filter(e => e.type === 'pack_unopen').map(e => e.data.open));
   return ev.filter(e => e.type === 'pack_open' && !back.has(e.data.open)).sort((a, b) => b.at.localeCompare(a.at));
 }
-async function openPackModal() {
+async function openPackModal(find = '') {
   if (!(await needShift())) return;
   const lv = await stockLevels(), done = (await openedPacks(S.shift.id)).filter(e => seesShift(S.shift) || byMe(e));
   const packs = S.products.filter(p => p.category === 'tobacco' && visible(p));
-  openModal(`<h2>🚬 أي باكيت بدك تفتح؟ ${closeBtn}</h2><input id="oq" type="search" placeholder="ابحث عن النوع" autocomplete="off">
+  openModal(`<h2>🚬 أي باكيت بدك تفتح؟ ${closeBtn}</h2><input id="oq" type="search" value="${esc(find)}" placeholder="ابحث عن النوع" autocomplete="off">
     <div class="list" id="ol" style="max-height:48dvh;overflow:auto;margin-top:8px"></div>
     ${done.length ? `<h3>انفتح بهالشفت (${done.length})</h3><div class="list">${done.slice(0, 20).map(e => `<div class="item row"><span>${esc(e.data.name)} <span class="muted">${tm(e.at)} · ${esc(e.userName)}</span></span><button class="btn-ghost" data-un="${e.data.open}" data-sku="${e.data.sku}" style="flex:none">إلغاء</button></div>`).join('')}</div>` : ''}`, (m, back) => {
     const draw = () => {
@@ -698,7 +748,7 @@ async function openPackModal() {
       const u = e.target.closest('[data-un]'); if (!u || u.disabled) return;
       const sku = `${u.dataset.sku}-F`, id = u.dataset.un, pack = S.products.find(p => p.sku === u.dataset.sku);
       if ((S.loose.get(sku) || 0) - looseInCart(sku) < PACK_STICKS) { toast('انباع من هالباكيت، فما بينلغى', true); return; }
-      if (!(await confirmModal('إلغاء فتح الباكيت', `بيرجع باكيت <b>${esc(pack?.name)}</b> للمخزون وبتنقص ${PACK_STICKS} سيجارة فرط.`, 'إلغاء الفتح', true))) return;
+      if (!(await askPin('إلغاء فتح الباكيت', `بيرجع باكيت <b>${esc(pack?.name)}</b> للمخزون وبتنقص ${PACK_STICKS} سيجارة فرط.`, 'إلغاء الفتح'))) return;
       u.disabled = true;
       const at = nowISO(), mv = (part, k, qty) => ({ store: 'stock_moves', value: { id: `${id}-u${part}`, at, sku: k, qty, kind: 'unopened', refId: id, shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() } });
       await db.putMany([mv('p', u.dataset.sku, 1), mv('s', sku, -PACK_STICKS), logEvent('pack_unopen', { open: id, sku: u.dataset.sku, name: pack?.name })]);
@@ -1146,7 +1196,8 @@ async function openSales() {
       if (!vb) return;
       const sale = sales.find(s => s.id === vb.dataset.void);
       const reason = await promptModal({ title: `إلغاء الفاتورة #${sale.no}`, label: 'ليش بدك تلغيها؟', okText: 'إلغاء الفاتورة' });
-      if (!reason) return;
+      if (!reason || !(await askPin(`إلغاء الفاتورة #${sale.no}`, `المجموع <b class="num">${fmt(sale.totalFils)}</b>. السبب: ${esc(reason)}`, 'إلغاء الفاتورة'))) return;
+      if ((await db.byIndex('voids', 'shiftId', sale.shiftId)).some(x => x.saleId === sale.id)) { toast('هالفاتورة ملغية من قبل', true); closeModal(back); openSales(); return; }
       const v = { id: uuid(), saleId: sale.id, shiftId: sale.shiftId, at: nowISO(), userId: S.user.id, userName: who(), reason };
       const writes = [{ store: 'voids', value: v }, logEvent('void', { saleId: sale.id, no: sale.no, totalFils: sale.totalFils, reason })];
       for (const l of sale.lines) {
@@ -1289,7 +1340,7 @@ function staffLinkSection(box) {
           <button class="btn-ghost" data-rm="${d.id}" style="flex:none">فصل</button></div></div>`; }).join('') : '<p class="muted">ولا جهاز لسا.</p>';
       box.querySelector('#inv-devs').onclick = async e => {
         const b = e.target.closest('[data-rm]'); if (!b) return;
-        if (!(await confirmModal('فصل الجهاز', 'هالجهاز ما رح يقدر يحفظ أو ينزّل من السحابة بعد هيك.', 'فصل', true))) return;
+        if (!(await askPin('فصل الجهاز', 'هالجهاز ما رح يقدر يحفظ أو ينزّل من السحابة بعد هيك.', 'فصل'))) return;
         await sync.removeMember(b.dataset.rm); draw();
       };
     } catch (e) { box.querySelector('#inv-devs').innerHTML = `<p class="warn">${esc(e.message)}</p>`; }
@@ -1378,7 +1429,7 @@ async function moneyDetail(type, id, after) {
     ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : '<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>'}`, m => {
     m.querySelector('#mvoid')?.addEventListener('click', async () => {
       const owner = approver();
-      if (!(await confirmModal('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة', true))) return;
+      if (!(await askPin('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة'))) return;
       const voided = { ...r, voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
       const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
       if ((await db.get(store, r.id))?.voidedAt) { closeModal(back); after?.(); toast('هاي الحركة ملغية من قبل', true); return; }
@@ -1573,6 +1624,7 @@ function openPurchase(after, inv = null, draft = null) {
     <label>من وين؟ (المورّد أو المحل، اختياري)</label><input id="sup" autocomplete="off">
     <div class="row" style="margin-top:10px;gap:6px">
       <button type="button" id="add-old">+ صنف مسجّل</button><button type="button" id="add-new">+ صنف جديد</button><button type="button" id="add-cam" style="flex:none">📷</button></div>
+    ${inv ? '' : '<div class="row" style="margin-top:6px;gap:6px"><button type="button" id="add-bean">☕ أكياس بن ربع</button><button type="button" id="add-cup">🥤 كاسات كرتون</button></div>'}
     ${inv ? `<p class="muted">${inv.noNumber ? 'فاتورة بدون رقم' : `فاتورة رقم <b class="num">${esc(inv.no)}</b>`} · ${dtm(inv.at)}<br>راجع الأصناف، وبعدين احفظ. ما بينحفظ شي قبل ما تكبس حفظ.</p>`
       : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 ارفع ملف مشتريات (إكسل)</button><input type="file" id="add-filef" accept=".xlsx,.json,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden><p style="margin:6px 0 0;font-size:.85rem"><a href="hufhuf-purchases-template.xlsx" download>⬇️ نزّل القالب الفاضي</a></p>'}
     <div class="list" id="plines" style="margin-top:8px"></div>
@@ -1599,7 +1651,8 @@ function openPurchase(after, inv = null, draft = null) {
     const stash = () => keep(buyKey(), lines.length ? { recId, inv, lines, sup: m.querySelector('#sup').value, note: m.querySelector('#pnote').value } : null);
     m.querySelector('#sup').addEventListener('input', stash); m.querySelector('#pnote').addEventListener('input', stash);
     m.querySelector('#pfresh')?.addEventListener('click', async () => {
-      if (!(await confirmModal('ابدأ من جديد', `بدك تمسح ${lines.length} صنف ما انحفظوا؟`, 'امسح', true))) return;
+      if (!(await askPin('ابدأ من جديد', `بدك تمسح ${lines.length} صنف ما انحفظوا؟`, 'امسح'))) return;
+      await db.putMany([logEvent('draft_clear', { what: 'مشتريات', items: lines.map(l => `${l.name} × ${qtyFmt(l.qty)} = ${fmt(l.totalFils)}`) })]);
       lines.length = 0; keep(buyKey(), null); closeModal(back); openPurchase(after);
     });
     const push = l => { if (l) { lines.push(l); draw(); } };
@@ -1621,7 +1674,12 @@ function openPurchase(after, inv = null, draft = null) {
       const r = await purchaseLine(l.product, null, { per: l.per || '', qty: +(l.per ? l.qty / l.per : l.qty).toFixed(3), total: fmt(l.totalFils) });
       if (r) { Object.assign(l, { qty: r.qty, totalFils: r.totalFils, per: r.per }); draw(); }
     });
-    m.querySelector('#plines').addEventListener('click', e => { const b = e.target.closest('[data-rm]'); if (b) { lines.splice(+b.dataset.rm, 1); draw(); } });
+    m.querySelector('#plines').addEventListener('click', async e => {
+      const b = e.target.closest('[data-rm]'), l = b && lines[+b.dataset.rm]; if (!l) return;
+      if (!(await askPin('حذف من المشتريات', `<b>${esc(l.name)}</b> × ${qtyFmt(l.qty)} = ${fmt(l.totalFils)}`, 'احذفه'))) return;
+      await db.putMany([logEvent('draft_clear', { what: 'مشتريات', items: [`${l.name} × ${qtyFmt(l.qty)} = ${fmt(l.totalFils)}`] })]);
+      lines.splice(lines.indexOf(l), 1); draw();
+    });
     const addOld = async () => {
       const p = await pickProduct('شو اشتريت؟', { canAdd: true }); if (!p) return;
       push(await (p.add ? purchaseLine(null, /^\d{6,}$/.test(p.add) ? p.add : null, { name: /^\d{6,}$/.test(p.add) ? '' : p.add }) : purchaseLine(p)));
@@ -1641,6 +1699,8 @@ function openPurchase(after, inv = null, draft = null) {
     m.querySelector('#add-old').onclick = addOld;
     m.querySelector('#add-new').onclick = async () => push(await purchaseLine(null));
     m.querySelector('#add-cam').onclick = () => openScanner(addCode);
+    m.querySelector('#add-cup')?.addEventListener('click', async () => push(await purchaseLine(await ensureCup())));
+    m.querySelector('#add-bean')?.addEventListener('click', async () => { const b = newest(supplies().filter(isBean)); push(await (b ? purchaseLine(b) : purchaseLine(null, null, { name: 'قهوة عميد', supply: true }))); });
     m.querySelector('#psave').onclick = async () => {
       const warn = m.querySelector('p.warn');
       if (!lines.length) { warn.hidden = false; warn.textContent = 'زيد صنف واحد على الأقل'; return; }
@@ -1715,7 +1775,7 @@ function openPurchase(after, inv = null, draft = null) {
 function purchaseLine(p, barcode = null, was = null) {
   return new Promise(resolve => {
     let line = null, forSale = true, next = null, sure = '';
-    const isNew = !p;
+    const isNew = !p, isCup = p?.status === 'supply' && CUP_RE.test(p.name);
     const back = openModal(`<h2>${isNew ? 'صنف جديد' : esc(p.name)} ${closeBtn}</h2>
       <form id="lf">
         ${isNew ? `<label>الاسم</label><input name="name" value="${esc(was?.name)}" autocomplete="off" autofocus><div data-like></div>
@@ -1724,9 +1784,9 @@ function purchaseLine(p, barcode = null, was = null) {
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><div class="row"><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off"><button type="button" data-cam style="flex:none">📷</button></div>`
         : `<p class="muted">${!boss() ? '' : p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? `${boss() ? ' · ' : ''}سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
-        <div class="row" id="perrow" ${isKiloItem(p) ? 'hidden' : ''}><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${isKiloItem(p) ? '' : esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
-        <div class="seg" id="kq" ${isKiloItem(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
-        <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" value="${esc(was?.qty)}" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
+        <div class="row" id="perrow" ${isKiloItem(p) || isBean(p) ? 'hidden' : ''}><div><label>${isCup ? 'كم كاسة بالكيس أو الكرتونة' : 'بالعلبة/الكرتونة؟ كم حبة فيها'}</label><input name="per" inputmode="numeric" class="num" value="${isKiloItem(p) || isBean(p) ? '' : esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
+        <div class="seg" id="kq" ${isKiloItem(p) || isBean(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
+        <div class="row"><div><label id="qlbl">${isBean(p) ? 'كم كيس ربع' : isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" value="${esc(was?.qty)}" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
           <div><label>دفعت كله (دينار)</label><input name="total" inputmode="decimal" class="num" value="${esc(was?.total)}" autocomplete="off"></div></div>
         <p class="muted" id="unit" style="font-size:.85rem"></p>
         <p class="warn" hidden></p>
@@ -1748,32 +1808,38 @@ function purchaseLine(p, barcode = null, was = null) {
         m.querySelector('#sell').hidden = !forSale;
       });
       f.barcode?.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
-      const byKilo = () => isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.elements.name.value) || SUGAR_RE.test(f.elements.name.value)) && !CUP_RE.test(f.elements.name.value));
+      const byBag = () => isBean(p) || (isNew && !forSale && COFFEE_RE.test(f.elements.name.value) && !SUGAR_RE.test(f.elements.name.value) && !CUP_RE.test(f.elements.name.value));
+      const byKilo = () => byBag() || isKiloItem(p) || (isNew && !forSale && SUGAR_RE.test(f.elements.name.value) && !CUP_RE.test(f.elements.name.value));
       const showUnit = () => {
         const q = parseQty(f.qty.value), t = parseJOD(f.total.value);
         const kilo = byKilo();
         m.querySelector('#perrow').hidden = kilo; const per = kilo ? null : parseQty(f.per.value);
-        m.querySelector('#qlbl').textContent = per ? 'كم علبة' : kilo ? 'الوزن (كيلو)' : 'الكمية';
+        m.querySelector('#qlbl').textContent = per ? (isCup ? 'كم كيس أو كرتونة' : 'كم علبة') : byBag() ? 'كم كيس ربع' : kilo ? 'الوزن (كيلو)' : 'الكمية';
         m.querySelector('#kq').hidden = !kilo || !!per;
-        f.qty.placeholder = kilo ? '0.25 = ربع، أو 250غ' : '';
+        f.qty.placeholder = byBag() ? 'مثلاً 6' : kilo ? '0.25 = ربع، أو 250غ' : '';
+        if (byBag()) {
+          const n = q && bagFor(q), cups = n ? Math.round(n * BAG_KG * CUPS_PER_KG) : 0;
+          m.querySelector('#unit').innerHTML = n ? `<b class="num">${qtyFmt(n)}</b> كيس ربع = ${qtyFmt(+(n * BAG_KG).toFixed(3))} كيلو${t ? ` · الكيس بـ <b class="num">${fmt(Math.round(t / n))}</b>` : ''} · بيطلع تقريباً <b class="num">${cups}</b> كاسة${t ? ` · بن الكاسة بـ <b class="num">${fmt(Math.round(t / cups))}</b>` : ''}` : 'اكتب عدد أكياس الربع. إذا بدك بالوزن اكتب 250غ';
+          return;
+        }
         if (kilo && q && !per) {
-          const bean = isBean(p) || (isNew && COFFEE_RE.test(f.name.value));
-          const cups = bean ? Math.round(q * CUPS_PER_KG) : 0, w = q < 1 ? `${Math.round(q * 1000)} غرام` : `${qtyFmt(+q.toFixed(3))} كيلو`;
-          m.querySelector('#unit').innerHTML = `${w}${t ? ` · الكيلو بـ <b class="num">${fmt(Math.round(t / q))}</b>` : ''}${cups ? ` · بيطلع تقريباً <b class="num">${cups}</b> كاسة${t ? ` · بن الكاسة بـ <b class="num">${fmt(Math.round(t / cups))}</b>` : ''}` : ''}`;
+          m.querySelector('#unit').innerHTML = `${q < 1 ? `${Math.round(q * 1000)} غرام` : `${qtyFmt(+q.toFixed(3))} كيلو`}${t ? ` · الكيلو بـ <b class="num">${fmt(Math.round(t / q))}</b>` : ''}`;
           return;
         }
         m.querySelector('#unit').textContent = q && t ? (per ? `يعني ${qtyFmt(q * per)} حبة، الحبة بـ ${fmt(Math.round(t / (q * per)))} (العلبة ${fmt(Math.round(t / q))})` : `يعني ${kilo ? 'الكيلو' : 'الحبة'} بـ ${fmt(Math.round(t / q))}`) : '';
       };
-      m.querySelector('#kq').addEventListener('click', e => { const b = e.target.closest('[data-kg]'); if (!b) return; f.qty.value = b.dataset.kg; showUnit(); f.total.focus(); });
+      m.querySelector('#kq').addEventListener('click', e => { const b = e.target.closest('[data-kg]'); if (!b) return; f.qty.value = byBag() ? b.dataset.kg / BAG_KG : b.dataset.kg; showUnit(); f.total.focus(); });
       f.qty.addEventListener('input', showUnit); f.total.addEventListener('input', showUnit); f.per.addEventListener('input', showUnit); if (isNew) f.elements.name.addEventListener('input', showUnit); // f.name is the form's own name when there is no such field
       m.querySelector('#ltype')?.addEventListener('click', showUnit);
-      f.addEventListener('submit', e => {
+      f.addEventListener('submit', async e => {
         e.preventDefault();
         const warn = m.querySelector('p.warn'); const say = (t, x) => { warn.hidden = false; warn.innerHTML = esc(t) + (x ? `<br>${useBtn(x, `استعمل ${x.name}`)}` : ''); };
         if (!isKiloItem(p) && [f.qty.value, f.per.value].some(v => /^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(v))) return say('اكتب العدد بدون فاصلة، مثلاً 1000');
         const per = byKilo() ? null : parseQty(f.per.value); if (!byKilo() && f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
         const boxes = parseQty(f.qty.value); if (!boxes) return say(per ? 'اكتب كم علبة' : 'اكتب الكمية، مثلاً 10');
-        const qty = per ? boxes * per : boxes;
+        const qty = byBag() ? bagFor(boxes) : per ? boxes * per : boxes;
+        if (byBag() && !Number.isInteger(qty)) return say('البن بينسجّل أكياس ربع كاملة، مثلاً 6');
+        if (isNew && !forSale && CUP_RE.test(f.elements.name.value)) { const cup = await ensureCup(); next = cup; was = { qty: f.qty.value, total: f.total.value, per: f.per.value }; closeModal(b0); return; }
         const total = parseJOD(f.total.value); if (total === null) return say('اكتب المبلغ بالدينار، مثلاً 25.000');
         // Typing pieces where boxes are asked, or a wrong digit, spoils cost and stock: ask once when the numbers look odd.
         const unit = total / qty, sell = isNew ? (forSale ? parseJOD(f.price.value) : null) : p.status === 'supply' ? null : p.price_fils, last = p?.cost_fils;
@@ -1797,6 +1863,7 @@ function purchaseLine(p, barcode = null, was = null) {
         line = { sku: product.sku, name: product.name, qty: +qty.toFixed(3), totalFils: total, product, isNew: isUnsaved(product), per };
         closeModal(b0);
       });
+      if (was?.supply) m.querySelector('#ltype [data-s="0"]')?.click();
       showUnit();
     });
     back._onClose = () => resolve(next ? purchaseLine(next, null, was) : line);
@@ -1818,10 +1885,18 @@ const SUGAR_RE = /سكر|sugar/i;
 const supplies = () => S.products.filter(p => p.status === 'supply');
 const newest = list => list.sort((a, b) => (b.last_bought_at || '').localeCompare(a.last_bought_at || ''))[0] || null;
 const CUP_SKU = 'HF-CUP'; // the same on every phone, so two phones can never make two of it
+async function ensureCup() {
+  await reload();
+  if (!cupItem()) { await db.putMany([{ store: 'products', value: { sku: CUP_SKU, name: 'كاسات كرتون', category: 'other', department: 'goods', price_fils: null, barcode: null, status: 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() } }, logEvent('product_add', { sku: CUP_SKU, before: null, after: { name: 'كاسات كرتون' } })]); await reload(); }
+  return cupItem();
+}
 const cupItem = () => supplies().find(p => p.sku === CUP_SKU) || newest(supplies().filter(p => CUP_RE.test(p.name)));
 const sugarItem = () => newest(supplies().filter(p => SUGAR_RE.test(p.name) && !CUP_RE.test(p.name)));
 const isBean = p => p?.status === 'supply' && COFFEE_RE.test(p.name) && !CUP_RE.test(p.name) && !SUGAR_RE.test(p.name);
-const isKiloItem = p => isBean(p) || !!p?.by_weight || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
+const BAG_KG = 0.25; // coffee is bought and counted in closed quarter-kilo bags; the open bag is a buffer and is never counted
+const near = (p, d) => (d != null && isBean(p) && Math.abs(d) < 1 ? 0 : d); // less than one bag = the open one
+const bagFor = n => (Number.isInteger(n) ? n : +(n / BAG_KG).toFixed(3)); // a whole number is bags, "1.5" or "250 g" is a weight
+const isKiloItem = p => !!p?.by_weight || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
 const isHotDrink = p => p && p.status !== 'supply' && p.category === 'hot';
 const HOT = () => SHOP.hot || {};
 function defaultMat(p) {
@@ -1833,8 +1908,8 @@ function recipeOf(p) {
   const r = HOT().recipes?.[p.sku] || {};
   const mat = r.mat !== undefined ? (S.products.find(x => x.sku === r.mat) ?? null) : defaultMat(p);
   const coffee = /قهوة/.test(p.name);
-  let per = r.per ?? (coffee ? (SHOP.coffee?.cupsPerKg || CUPS_PER_KG) : null);
-  return { mat, per };
+  const said = r.per ?? (coffee ? (SHOP.coffee?.cupsPerKg || CUPS_PER_KG) : null); // for coffee: cups in a kilo
+  return { mat, said, per: said && isBean(mat) ? said * BAG_KG : said };
 }
 const cupFils = () => HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
 const sugarPer = () => HOT().sugarPer ?? null;
@@ -1888,7 +1963,7 @@ async function stockLevels() {
   }
   return lv;
 }
-const unitOf = p => (isKiloItem(p) ? 'كيلو' : isLoose(p) ? 'سيجارة' : 'حبة');
+const unitOf = p => (isBean(p) ? 'كيس ربع' : isKiloItem(p) ? 'كيلو' : isLoose(p) ? 'سيجارة' : 'حبة');
 // Where each expected number comes from: the last count, then what came in and what went out after it.
 // off = what the counts of the last 24 hours corrected (null when it was the item's very first number).
 async function stockFlow() {
@@ -1936,6 +2011,7 @@ async function joinItems(fromSku, toSku, typed = []) {
     label: `"${a.name}" بيتوقف، و"${b.name}" بيضل بنفس الاسم والباركود والسعر (${b.price_fils != null ? fmt(b.price_fils) : 'بدون سعر'}). بالنظام: ${known(a.sku)} و ${known(b.sku)}${said.length ? `. اللي كتبته: ${said.join(' و ')}` : ''}. كم حبة عندك منه هلأ بالمجموع؟`, value: said.length === 1 ? said[0] : '' });
   if (v === null) return false;
   const n = parseCount(v); if (n == null) { toast('اكتب عدد صحيح', true); return false; }
+  if (!(await askPin('دمج صنفين', `<b>${esc(a.name)}</b> رح يتوقف، وعدده بيصير على <b>${esc(b.name)}</b> = ${qtyFmt(n)}`, 'ادمجهم'))) return false;
   const at = nowISO(), later = new Date(Date.parse(at) + 1).toISOString(), id = uuid(), qa = lv.get(a.sku)?.qty || 0, both = lv.get(a.sku)?.known && lv.get(b.sku)?.known;
   const who_ = { shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() }, mv = (part, sku, qty) => ({ store: 'stock_moves', value: { id: `${id}-${part}`, at, sku, qty, kind: 'merged', refId: id, ...who_ } });
   const was = (lv.get(b.sku)?.qty || 0) + (both ? qa : 0);
@@ -1958,10 +2034,10 @@ function adminStock(body, focus, match = false) {
   const stash = () => keep(COUNT, counts.size || edits.size ? { counts: [...counts], edits: [...edits] } : null);
   const open = new Set();    // rows with details shown
   body.innerHTML = `${match ? `<p class="muted">كل الموجودات: دخان، بضاعة، مشروبات، بن، وكاسات كرتون. المفروض = آخر عدّ + اللي دخل − اللي طلع. اكتب الموجود، والفرق بيطلع لحاله. كل مشروب ساخن بيخصم كاسة كرتون وحدة.</p>
-    <div id="mcup"></div><div id="msum"></div>` : ''}<p class="muted" ${match ? 'hidden' : ''}>لكل صنف: المفروض حسب النظام، واكتب العدد الحقيقي. الفرق بيطلع لحاله. بالآخر اكبس حفظ. ▾ للباركود والسعر.</p>
+    <div id="mbase"></div><div id="mcup"></div><div id="msum"></div>` : ''}<p class="muted" ${match ? 'hidden' : ''}>لكل صنف: المفروض حسب النظام، واكتب العدد الحقيقي. الفرق بيطلع لحاله. بالآخر اكبس حفظ. ▾ للباركود والسعر.</p>
     <div class="row"><select id="ssec" aria-label="القسم"></select><button id="sx" style="flex:none">📤 إكسل</button></div>
     <div class="row"><input id="sq" type="search" placeholder="ابحث" value="${esc(focus)}" autocomplete="off"><button id="sscan" style="flex:none" aria-label="امسح باركود">📷</button></div>
-    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button>${match ? '<button data-f="todo">ضل نعدّه</button><button data-f="diff">فروقات بس</button>' : ''}</div>
+    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button>${boss() ? '<button data-f="nocost">بدون كلفة</button>' : ''}${match ? '<button data-f="todo">ضل نعدّه</button><button data-f="diff">فروقات بس</button>' : ''}</div>
     ${counts.size || edits.size ? '<p class="alert" id="sdraft">رجّعنا الجرد اللي ما انحفظ. كمّل واكبس حفظ، أو <button class="btn-ghost" id="sclear">امسحه</button></p>' : ''}
     <p class="alert" id="spend" hidden></p>
     <div id="slist" class="list"></div>
@@ -1971,14 +2047,15 @@ function adminStock(body, focus, match = false) {
   const hasBarcode = p => Boolean(p.barcode || String(val(p.sku, 'barcode', '')).trim());
   const countable = canCount;
   body.querySelector('#ssec').innerHTML = '<option value="">كل الأقسام</option>' + countSections().map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
-  const gap = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? '' : diffQty(+(n - r.qty).toFixed(3)); };
+  const gap = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? '' : diffQty(near(bySkuNow(sku), +(n - r.qty).toFixed(3))); };
+  const bySkuNow = sku => S.products.find(x => x.sku === sku);
   const diffQty = d => (d === 0 ? '✓' : `<span class="${tone(d)}">${d > 0 ? '+' : ''}${qtyFmt(d)}</span>`);
   const hasPrice = p => p.status === 'supply' || String(val(p.sku, 'price', p.price_fils != null ? '1' : '')).trim() !== '';
-  const gapNum = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? null : +(n - r.qty).toFixed(3); };
-  const offBy = sku => gapNum(sku) ?? flow.get(sku)?.off ?? null; // typed now, else what the last day's count found
+  const gapNum = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? null : near(bySkuNow(sku), +(n - r.qty).toFixed(3)); };
+  const offBy = sku => gapNum(sku) ?? near(bySkuNow(sku), flow.get(sku)?.off ?? null); // typed now, else what the last day's count found
   const doneNow = sku => parseCount(counts.get(sku)?.text) != null || !!flow.get(sku)?.fresh;
   const flowLine = p => {
-    const x = flow.get(p.sku); if (!x) return '';
+    const f0 = flow.get(p.sku); if (!f0) return ''; const x = { ...f0, off: near(p, f0.off) };
     const u = unitOf(p), parts = [x.last ? `آخر عدّ <span class="num">${qtyFmt(x.last.counted)}</span> (${dtm(x.last.at)})` : 'ما انعدّ لسا', x.in && `دخل <span class="num">${qtyFmt(x.in)}</span>`, x.out && `طلع <span class="num">${qtyFmt(x.out)}</span>`];
     const res = !x.fresh ? '' : x.off == null ? ' · أول عدّ' : x.off === 0 ? ' · ✓ مطابق' : ` · <b class="${tone(x.off)}">${x.off > 0 ? 'زيادة' : 'نقص'} ${qtyFmt(Math.abs(x.off))} ${u}</b>`;
     return `<div class="muted" style="font-size:.78rem;padding:0 4px">${parts.filter(Boolean).join(' · ')}${res}</div>`;
@@ -2000,6 +2077,7 @@ function adminStock(body, focus, match = false) {
     if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
     if (filter === 'info') list = list.filter(p => !hasBarcode(p) || !hasPrice(p));
     if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.known && lv.get(p.sku).qty <= LOW_STOCK);
+    if (filter === 'nocost') list = list.filter(p => p.cost_fils == null);
     if (filter === 'todo') list = list.filter(p => !doneNow(p.sku));
     if (filter === 'diff') list = list.filter(p => offBy(p.sku));
     const pend = body.querySelector('#spend');
@@ -2013,7 +2091,7 @@ function adminStock(body, focus, match = false) {
         <div class="row" style="align-items:center">
           <button type="button" class="btn-ghost" data-open="${p.sku}" style="flex:1;text-align:start;padding:4px">
             <b>${esc(p.name)}</b> ${isOpen ? '▴' : '▾'}${tags.map(t => ` <span class="badge">${t}</span>`).join('')}
-            <div class="muted" style="font-size:.8rem">المفروض: ${now}${match && r?.known ? ` ${unitOf(p)}` : ''}${codesOf(p).length ? ` · <span class="num">${esc(codesOf(p)[0])}</span>` : ''}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
+            <div class="muted" style="font-size:.8rem">المفروض: ${now}${match && r?.known ? ` ${unitOf(p)}` : ''}${codesOf(p).length ? ` · <span class="num">${esc(codesOf(p)[0])}</span>` : ''}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}${boss() ? (p.cost_fils != null ? ` · كلفة ${fmt(p.cost_fils)}` : ' · <span class="down">بدون كلفة</span>') : ''}${isBean(p) ? '<br>عدّ الأكياس المسكّرة بس. المفتوح ما بينعدّ' : ''}</div></button>
           ${pendingCode ? `<button type="button" class="${hasBarcode(p) ? '' : 'btn-primary'}" data-link="${p.sku}" style="flex:none">${hasBarcode(p) ? 'باركود ثاني' : 'اربطه هون'}</button>` : ''}
           <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku)?.text)}" style="max-width:80px" autocomplete="off"><span class="num" data-gap="${p.sku}" style="flex:none;min-width:34px;text-align:center">${gap(p.sku)}</span>
         </div>${match ? flowLine(p) : ''}
@@ -2063,15 +2141,22 @@ function adminStock(body, focus, match = false) {
   const box = body.closest('.modal-back'); if (box) box._onScan = scan;
   body.querySelector('#ssec').onchange = e => { sect = e.target.value; body.querySelector('#sq').value = ''; draw(); };
   body.querySelector('#sx').onclick = () => exportCount(counts);
+  const drawBase = async () => {
+    const box = body.querySelector('#mbase'); if (!box) return;
+    const b = (await db.all('events')).filter(e => e.type === 'baseline').sort((x, y) => y.at.localeCompare(x.at))[0];
+    box.innerHTML = `<div class="item">${b ? `📌 نقطة البداية: <b>${dtm(b.data.at)}</b> · ${b.data.counted} صنف${boss() ? ` · بالكلفة <b class="num">${fmt(b.data.costFils)}</b>` : ''}` : '📌 لسا ما في نقطة بداية'}
+      <div class="muted" style="font-size:.85rem">1) نزّل 📤 إكسل  2) عبّوا الأصفر  3) المالك بيرفع الملف</div>${boss() ? '<button type="button" class="btn-primary" id="mbup" style="width:100%;margin-top:6px">📥 ارفع الجرد وثبّته كنقطة بداية</button>' : ''}</div>`;
+    box.querySelector('#mbup')?.addEventListener('click', () => openBaseline(async () => { await load(); draw(); drawBase(); }));
+  };
+  drawBase();
   body.querySelector('#mcup')?.addEventListener('click', async e => {
     if (e.target.id !== 'mkcup') return; e.target.disabled = true;
-    await reload();
-    if (!cupItem()) await db.putMany([{ store: 'products', value: { sku: CUP_SKU, name: 'كاسات كرتون', category: 'other', department: 'goods', price_fils: null, barcode: null, status: 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() } }, logEvent('product_add', { sku: CUP_SKU, before: null, after: { name: 'كاسات كرتون' } })]);
-    await reload(); await load(); showAll('كاسات كرتون'); draw(); toast('انضافت. عدّ الكاسات الموجودة واكتب العدد');
+    await ensureCup(); await load(); showAll('كاسات كرتون'); draw(); toast('انضافت. عدّ الكاسات الموجودة واكتب العدد');
   });
   body.querySelector('#sscan').onclick = () => openScanner(scan);
   body.querySelector('#sclear')?.addEventListener('click', async () => {
-    if (!(await confirmModal('امسح الجرد', 'بدك تمسح الجرد اللي ما انحفظ؟', 'امسح', true))) return;
+    if (!(await askPin('امسح الجرد', 'بدك تمسح الجرد اللي ما انحفظ؟', 'امسح'))) return;
+    await db.putMany([logEvent('draft_clear', { what: 'جرد', items: [...counts].map(([sku, c]) => `${nameOf(sku)} = ${c.text}`) })]);
     counts.clear(); edits.clear(); stash(); body.querySelector('#sdraft').remove(); draw();
   });
   body.querySelector('#sq').addEventListener('input', draw);
@@ -2094,7 +2179,7 @@ function adminStock(body, focus, match = false) {
   body.querySelector('#sbad').addEventListener('click', async e => {
     const b = e.target.closest('[data-join],[data-drop]'); if (!b) return;
     const c = clashes[+(b.dataset.join ?? b.dataset.drop)]; if (!c) return;
-    if (b.dataset.drop != null) { forget(c.sku, 'barcode', 'more'); clashes = clashes.filter(x => x !== c); showHeld([], false); draw(); toast('انشال الباركود من هالصنف. اكبس حفظ عشان ينحفظ عدده'); return; }
+    if (b.dataset.drop != null) { if (!(await askPin('شيل الباركود', `الباركود <b class="num">${esc(c.code)}</b> بينشال من ${esc(nameOf(c.sku))} (لسا ما انحفظ عليه)`, 'شيله'))) return; forget(c.sku, 'barcode', 'more'); clashes = clashes.filter(x => x !== c); showHeld([], false); draw(); toast('انشال الباركود من هالصنف. اكبس حفظ عشان ينحفظ عدده'); return; }
     if (await joinItems(c.sku, c.owner, [counts.get(c.sku)?.text, counts.get(c.owner)?.text])) {
       counts.delete(c.sku); counts.delete(c.owner); edits.delete(c.sku); stash();
       clashes = clashes.filter(x => x !== c); await load(); showHeld([], false); draw(); if (S.screen === 'pos') renderGrid();
@@ -2140,6 +2225,7 @@ function adminStock(body, focus, match = false) {
         const n = parseCount(c.text);
         if (n === undefined || held.has(sku)) continue;
         if (/^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(c.text) && !isKiloItem(S.products.find(x => x.sku === sku))) { bad.push(`${nameOf(sku)}: اكتب العدد "${c.text}" بدون فاصلة، مثلاً 1000`); continue; }
+        if (n != null && isBean(bySkuNow(sku)) && !Number.isInteger(n)) { bad.push(`${nameOf(sku)}: عدّ أكياس الربع المسكّرة بس، رقم كامل`); continue; }
         if (n === null) { bad.push(`${nameOf(sku)}: العدد "${c.text}" مش رقم`); continue; }
         // Compared with the stock at the moment it was typed, so cups sold while counting are still taken off.
         const was = stockOf(moves.filter(m => m.sku === sku && m.at <= c.at));
@@ -2200,7 +2286,7 @@ async function adminPerf(body, focus) {
       if (s.kind !== 'gift' && !s.legacy) { u.inv++; invoices++; }
       for (const l of s.lines) {
         const p = bySku.get(l.sku);
-        const realCost = l.legacy ? legacyCost(l) : (l.costFils ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? (p?.cost_fils != null ? p.cost_fils * perLine(l) : null));
+        const realCost = l.legacy ? legacyCost(l) : ((l.uses?.some(u => isBean(bySku.get(u.sku)) && Math.abs(u.qty * CUPS_PER_KG - l.qty) < 0.01) ? drinkCost(p).total : l.costFils) ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? (p?.cost_fils != null ? p.cost_fils * perLine(l) : null));
         // No cost entered yet: count it at its selling price (no profit) until the real cost is entered.
         const unitCost = realCost ?? l.listFils ?? l.unitFils;
         if (realCost == null) assumedRev += l.qty * l.unitFils;
@@ -2330,7 +2416,7 @@ function coffeeKiloHTML(sales, voided, buys, moves, bySku) {
     <p class="muted" style="font-size:.8rem">المادة نفسها + السكر (${sugarFils() != null ? fmt(sugarFils()) : 'مش محسوب'}) + الكاسة الكرتون (${cupFils() != null ? fmt(cupFils()) : 'مش محسوبة'}). بتعدّلها من ⚙️ ← المحل.</p>
     <table class="ptable"><tr><th>المشروب</th><th>المادة</th><th>تكلفة الكاسة</th><th>بيع</th><th>ربح الكاسة</th></tr>
     ${drinks.map(p => { const { mat, per } = recipeOf(p), c = drinkCost(p);
-      return `<tr><td>${esc(p.name)}</td><td>${mat ? `${esc(mat.name)}${per ? ` <span class="muted">(${per}/${isKiloItem(mat) ? 'كيلو' : 'وحدة'})</span>` : ' <span class="muted">(كم كاسة؟)</span>'}` : '<span class="muted">مش مربوطة</span>'}</td>
+      return `<tr><td>${esc(p.name)}</td><td>${mat ? `${esc(mat.name)}${per ? ` <span class="muted">(${per}/${isBean(mat) ? 'كيس ربع' : isKiloItem(mat) ? 'كيلو' : 'وحدة'})</span>` : ' <span class="muted">(كم كاسة؟)</span>'}` : '<span class="muted">مش مربوطة</span>'}</td>
         <td class="num">${c.total != null ? fmt(c.total) : '—'}</td><td class="num">${fmt(p.price_fils)}</td>
         <td class="num ${c.total != null ? tone(p.price_fils - c.total) : ''}">${c.total != null ? `${fmt(p.price_fils - c.total)} (${pctFmt(p.price_fils - c.total, p.price_fils)})` : '—'}</td></tr>`; }).join('')}</table>`;
   // materials to check: each drink's own material, the sugar and the paper cups
@@ -2354,14 +2440,14 @@ function coffeeKiloHTML(sales, voided, buys, moves, bySku) {
     const used = opening + bought - (end.counted ?? 0), last = end.at;
     rows.push(used > 0 && cupsN ? { m, used, cupsN, rev, real: cupsN / used, last } : { m, none: true });
   }
-  const unit = m => (isKiloItem(m.p) ? 'كيلو' : 'وحدة');
+  const unit = m => (isBean(m.p) ? 'كيس ربع' : isKiloItem(m.p) ? 'كيلو' : 'وحدة');
   h += `<h3>📏 التقييم الفعلي (من الجرد)</h3><table class="ptable"><tr><th>المادة</th><th>انصرف</th><th>كاسات</th><th>فعلياً</th><th>المعتمد</th><th>ربح ال${'وحدة'}</th></tr>
     ${rows.map(r => { const m = r.m;
       if (r.none) return `<tr><td>${esc(m.p.name)}</td><td colspan="5" class="muted">بدها جرد بعد الشراء</td></tr>`;
-      const real = m.kind === 'cup' ? +(r.real).toFixed(2) : Math.round(r.real);
+      const real = m.kind === 'cup' || isBean(m.p) ? +(r.real).toFixed(m.kind === 'cup' ? 2 : 1) : Math.round(r.real);
       const price = m.p.cost_fils ?? 0;
       const profit = m.kind === 'mat' ? Math.round(r.rev / r.used - price - r.real * ((cupFils() ?? 0) + (sugarFils() ?? 0))) : null;
-      const off = m.kind === 'cup' ? (r.used > r.cupsN ? `${Math.round((r.used - r.cupsN) * 100 / r.used)}% توالف` : '') : (m.per && Math.abs(real - m.per) >= Math.max(2, m.per * 0.05) ? `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${real}">اعتمد ${real}</button>` : (m.per ? '👌' : `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${real}">اعتمد ${real}</button>`));
+      const off = m.kind === 'cup' ? (r.used > r.cupsN ? `${Math.round((r.used - r.cupsN) * 100 / r.used)}% توالف` : '') : (m.per && Math.abs(real - m.per) >= Math.max(isBean(m.p) ? 1 : 2, m.per * 0.05) ? `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${isBean(m.p) ? Math.round(real / BAG_KG) : real}">اعتمد ${real}</button>` : (m.per ? '👌' : `<button class="btn-primary" data-adopt="${m.kind}:${m.p.sku}:${isBean(m.p) ? Math.round(real / BAG_KG) : real}">اعتمد ${real}</button>`));
       return `<tr><td>${esc(m.p.name)}</td><td class="num">${qtyFmt(+r.used.toFixed(2))} ${unit(m)}</td><td class="num">${qtyFmt(r.cupsN)}</td>
         <td class="num"><b>${real}</b>/${m.kind === 'cup' ? 'كاسة' : unit(m)}</td><td class="num">${m.per ?? '—'} ${off}</td>
         <td class="num ${profit != null ? tone(profit) : ''}">${profit != null ? fmt(profit) : '—'}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted">سجّل شراء المواد من 💸</td></tr>'}</table>
@@ -2579,26 +2665,137 @@ async function positionCard(box) {
 }
 
 /* ---------- count sheet as an Excel file: always today's items, sections and expected numbers ---------- */
+const SHEET = ['رقم الصنف', 'الباركود', 'باركود ثاني', 'الصنف', 'القسم', 'الوحدة', 'سعر التكلفة', 'سعر البيع', 'الموجود', 'المفروض', 'الفرق', 'قيمة الموجود بالكلفة', 'آخر عدّ', 'وقته', 'دخل بعده', 'طلع بعده', 'فرق آخر 24 ساعة', 'ملاحظات', 'أصل الباركود', 'أصل الاسم', 'أصل القسم', 'أصل التكلفة', 'أصل البيع'];
+const jod = f => (f != null ? f / 1000 : null);
+// Every item with everything known about it. Yellow cells are for the shop to fill; the hidden columns at the end keep what was
+// there when the sheet was made, so only what somebody really changed is written back.
 async function exportCount(counts) {
-  const lv = await stockLevels(), fl = await stockFlow(), own = boss(); // cost and value are for the owner only
-  const rows = [['ورقة جرد ومطابقة هُفهف', dtm(nowISO()), who()], [], ['الباركود', 'الصنف', 'الوحدة', 'آخر عدّ', 'وقته', 'دخل بعده', 'طلع بعده', 'المفروض', 'الموجود', 'الفرق', 'فرق آخر 24 ساعة', ...(own ? ['كلفة الوحدة', 'القيمة بالكلفة'] : [])]], bold = new Set([0, 2]);
-  let sum = 0;
-  for (const g of countSections()) {
-    bold.add(rows.length); rows.push([g.name]);
-    for (const p of g.items) {
-      const r = lv.get(p.sku), x = fl.get(p.sku), n = rows.length + 1, typed = parseCount(counts?.get(p.sku)?.text), must = r?.known ? +r.qty.toFixed(3) : null, cost = p.cost_fils != null ? p.cost_fils / 1000 : null;
-      const have = typed ?? must, value = have != null && cost != null ? +(have * cost).toFixed(3) : ''; sum += value || 0;
-      rows.push([codesOf(p).join(' / '), p.name, unitOf(p), x?.last?.counted ?? null, x?.last ? dtm(x.last.at) : null, x?.in || null, x?.out || null, must, typed ?? null, { f: `IF(OR(H${n}="",I${n}=""),"",I${n}-H${n})`, v: must != null && typed != null ? +(typed - must).toFixed(3) : '' }, x?.off ?? null,
-        ...(own ? [cost, { f: `IF(OR(L${n}="",AND(H${n}="",I${n}="")),"",IF(I${n}="",H${n},I${n})*L${n})`, v: value }] : [])]);
-    }
-  }
-  if (own) { bold.add(rows.length); rows.push([null, 'المجموع (الأصناف اللي إلها كلفة)', null, null, null, null, null, null, null, null, null, null, { f: `SUM(M4:M${rows.length})`, v: +sum.toFixed(3) }]); }
+  await reload();
+  const lv = await stockLevels(), fl = await stockFlow(), own = boss(); // a cost already entered is for the owner only
+  const rows = [['ورقة جرد هُفهف', null, null, dtm(nowISO()), who(), ...Array(13).fill(null), nowISO()],
+    [`عبّوا الخانات الصفرا بس. خانة فاضية = ما بيتغيّر إشي. الباركود اللي مش موجود فاضي عشان تعبّوه. البن: أكياس الربع المسكّرة بس. صنف جديد: بآخر الورقة بدون رقم.${own ? '' : ' الكلفة المسجّلة ما بتطلع بهالحساب.'}`], SHEET], bold = new Set([0, 2]);
+  const put = (p, catLabel) => {
+    const r = lv.get(p.sku), x = fl.get(p.sku), n = rows.length + 1, can = canCount(p), typed = can ? parseCount(counts?.get(p.sku)?.text) : null, must = can && r?.known ? +r.qty.toFixed(3) : null, cost = own ? jod(p.cost_fils) : null, price = p.status === 'supply' ? null : jod(p.price_fils);
+    const d = must != null && typed != null ? near(p, +(typed - must).toFixed(3)) : '', diff = isBean(p) ? `IF(ABS(I${n}-J${n})<1,0,I${n}-J${n})` : `I${n}-J${n}`;
+    const note = [isHotDrink(p) && !can && 'بينعدّ من مادته', p.price_presets && 'سعره متغيّر', isBean(p) && 'أكياس ربع مسكّرة بس', ['inactive', 'inactive_planned'].includes(p.status) && 'موقوف', p.cost_fils == null && !isHotDrink(p) && 'بدون كلفة', p.price_fils == null && p.status !== 'supply' && !p.price_presets && 'بدون سعر', !p.barcode && p.status !== 'supply' && !isHotDrink(p) && 'بدون باركود', price != null && cost != null && cost > price && 'الكلفة أعلى من البيع'].filter(Boolean).join('، ');
+    rows.push([p.sku, p.barcode || null, (p.more_barcodes || []).join(' / ') || null, p.name, catLabel, unitOf(p), cost, price, typed ?? null, must, { f: `IF(OR(I${n}="",J${n}=""),"",${diff})`, v: d },
+      own ? { f: `IF(OR(I${n}="",G${n}=""),"",I${n}*G${n})`, v: typed != null && cost != null ? +(typed * cost).toFixed(3) : '' } : null,
+      x?.last?.counted ?? null, x?.last ? dtm(x.last.at) : null, can ? x?.in || null : null, can ? x?.out || null : null, near(p, x?.off ?? null), note || null, p.barcode || null, p.name, catLabel, cost, price]);
+  };
+  const off = p => ['inactive', 'inactive_planned'].includes(p.status);
+  for (const g of countSections(S.products.filter(p => !off(p)))) { bold.add(rows.length); rows.push([g.name]); for (const p of g.items) put(p, g.name); }
+  const last = rows.length;
+  if (own) { bold.add(rows.length); rows.push([null, null, null, null, null, null, null, null, null, null, 'المجموع', { f: `SUM(L4:L${last})`, v: +rows.slice(3).reduce((a, r) => a + (r[11]?.v || 0), 0).toFixed(3) }]); }
+  bold.add(rows.length); rows.push(['أصناف جديدة (اكتبوا الاسم والقسم والأسعار والعدد)']);
+  for (let k = 0; k < 25; k++) rows.push(Array(18).fill(null));
+  const stopped = S.products.filter(off); if (stopped.length) { bold.add(rows.length); rows.push(['موقوف (للعلم)']); for (const p of stopped) put(p, catName(p.category)); }
   const name = `hufhuf-jard-${dayOf(nowISO())}.xlsx`, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  const blob = new Blob([writeSheet('الجرد', rows, { widths: [24, 34, 9, 10, 18, 10, 10, 11, 11, 10, 16, 12, 15], bold, head: 3 })], { type }), file = new File([blob], name, { type });
+  const blob = new Blob([writeSheet('الجرد', rows, { widths: [13, 17, 17, 30, 13, 10, 12, 11, 11, 11, 9, 13, 9, 18, 9, 9, 11, 26, 5, 5, 5, 5, 5], bold, head: 3, text: new Set([1, 2]), fill: new Set([1, 2, 3, 4, 6, 7, 8]), hide: new Set([18, 19, 20, 21, 22]) })], { type }), file = new File([blob], name, { type });
   if (IS_IOS && navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   download(name, blob, type); toast('نزل ملف الجرد');
 }
 const canCount = p => !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !(isHotDrink(p) && (/قهوة|^كاسة/.test(p.name) || recipeOf(p).mat));
+// The filled sheet → what it would change. Nothing is written here.
+async function planBaseline(d) {
+  await reload();
+  const errors = [], notes = [], items = [], fresh = [], seen = new Set(), codes = new Map(S.products.flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
+  const secs = new Map([...pickCats().map(c => [norm(c.name), c.id]), [norm('مواد للقهوة'), 'supply']]);
+  const money = (v, cost) => (v == null ? undefined : typeof v === 'number' ? (v >= 0 ? Math.round(v * 1000) : null) : cost ? parseCost(v) : parseJOD(v));
+  for (const g of d.rows) {
+    const p = g.sku && S.products.find(x => x.sku === g.sku), at = `سطر ${g.r}${g.name ? ` (${g.name})` : ''}`, bad = t => errors.push(`${at}: ${t}`);
+    if (g.sku && !p) { if (g.name || g.count != null) bad(`رقم الصنف ${g.sku} مش معروف`); continue; }
+    if (!p && !g.name) { if ([g.count, g.cost, g.price, g.barcode].some(v => v != null)) bad('ناقص اسم الصنف'); continue; }
+    if (p && seen.has(p.sku)) { bad('مكرر بالورقة'); continue; } if (p) seen.add(p.sku);
+    const o = g.o, was = p || {}, next = {}, moved = (v, old) => v != null && v !== (old ?? null);
+    const cost = money(g.cost, true), price = money(g.price); if (cost === null) bad('سعر التكلفة مش رقم صحيح'); if (price === null) bad('سعر البيع مش رقم صحيح');
+    if (cost != null && moved(cost, money(o.cost)) && cost !== was.cost_fils) next.cost_fils = cost;
+    if (price != null && was.status !== 'supply' && !was.price_presets && moved(price, money(o.price)) && price !== was.price_fils) next.price_fils = price;
+    if (p && ((g.cost == null && o.cost != null) || (g.price == null && o.price != null) || (!g.barcode && o.barcode))) notes.push(`${at}: في خانة انمسحت، بيضل القديم`);
+    const cat = g.cat == null ? undefined : secs.get(norm(g.cat)); if (g.cat != null && !cat && (!p || moved(g.cat, o.cat))) bad(`القسم "${g.cat}" مش موجود`);
+    if (p && cat && cat !== 'supply' && moved(g.cat, o.cat) && was.status !== 'supply' && cat !== was.category) { next.category = cat; next.department = DEPT_OF(cat); }
+    if (p && g.name && moved(g.name, o.name) && g.name !== was.name) { const t = sameName(g.name); if (t && t.sku !== p.sku) bad(`الاسم موجود عند صنف ثاني`); else next.name = g.name; }
+    const add = [];
+    for (const c0 of [g.barcode, ...(g.more || [])].filter(Boolean)) {
+      const c = cleanCode(c0), k = codeKey(c), owner = codes.get(k); if (p && hasCode(p, c)) continue;
+      if (/e\+/i.test(c) || c.length < 3) { bad(`الباركود "${c}" مش واضح. خلي الخانة نص`); continue; }
+      if (owner && owner !== (p?.sku ?? at)) { bad(`الباركود ${c} موجود عند ${S.products.find(x => x.sku === owner)?.name ?? owner}`); continue; }
+      if (!add.includes(c)) { codes.set(k, p?.sku ?? at); add.push(c); }
+    }
+    if (add.length && was.barcode) notes.push(`${at}: الباركود الأول بيضل، والجديد بينزاد ثاني`);
+    let count; if (g.count != null) {
+      count = typeof g.count === 'number' ? g.count : parseCount(g.count);
+      if (count == null || count < 0) { bad(`العدد "${g.count}" مش رقم صحيح`); count = undefined; }
+      else if (p && !canCount(p)) { bad(isHotDrink(p) ? 'هالمشروب بينعدّ من مادته، فضّي العدد' : 'صنف موقوف أو سعره متغيّر، فضّي العدد'); count = undefined; }
+      else if (p && isBean(p) && !Number.isInteger(count)) { bad('أكياس الربع المسكّرة بس، رقم كامل'); count = undefined; }
+      else if (p && !isBean(p) && !isKiloItem(p) && !Number.isInteger(count)) bad(`العدد ${count} لازم يكون رقم كامل`);
+    }
+    const c1 = next.cost_fils ?? was.cost_fils, p1 = next.price_fils ?? was.price_fils; if (c1 != null && p1 != null && was.status !== 'supply' && c1 > p1) notes.push(`${at}: الكلفة ${fmt(c1)} أعلى من البيع ${fmt(p1)}`);
+    if (!p) {
+      if (sameName(g.name)) { bad('هالاسم موجود عندك من قبل. عبّي سطره الأصلي'); continue; }
+      if (!cat) { if (g.cat == null) bad('اكتب القسم'); continue; } if (cat !== 'supply' && price == null) { bad('اكتب سعر البيع'); continue; }
+      fresh.push({ name: g.name, cat, price: cat === 'supply' ? null : price, cost: cost ?? null, add, count }); continue;
+    }
+    items.push({ p, next, add, count });
+  }
+  const doubles = fresh.map(f => norm(f.name)).filter((n, i, a) => a.indexOf(n) !== i); if (doubles.length) errors.push('في صنف جديد مكتوب مرتين');
+  return { errors, notes, items, fresh };
+}
+function openBaseline(after) {
+  const input = document.createElement('input'); input.type = 'file'; input.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  input.onchange = async () => {
+    const file = input.files[0]; if (!file) return;
+    let d, plan; const buf = await file.arrayBuffer();
+    try { d = await readCount(buf); plan = await planBaseline(d); } catch (e) { toast(/[\u0600-\u06FF]/.test(e.message) ? e.message : 'ما قدرت أقرا الملف', true); return; }
+    showBaseline(d, plan, [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join(''), after);
+  };
+  input.click();
+}
+async function showBaseline(d, { errors, notes, items, fresh }, hash, after) {
+  const counted = [...items, ...fresh].filter(x => x.count != null), left = S.products.filter(canCount).filter(p => !items.some(x => x.p.sku === p.sku && x.count != null));
+  const costOf = x => x.next?.cost_fils ?? (x.p ? x.p.cost_fils : x.cost), cost = counted.reduce((a, x) => a + Math.round(x.count * (costOf(x) ?? 0)), 0), noCost = counted.filter(x => x.count && costOf(x) == null);
+  const again = (await db.all('events')).find(e => e.type === 'baseline' && e.data.file === hash), li = (t, a) => (a.length ? `<details style="margin-top:6px"><summary>${t}: <b>${a.length}</b></summary>${a.map(x => `<div class="muted" style="font-size:.85rem">${x}</div>`).join('')}</details>` : '');
+  const ch = (k, label) => items.filter(x => k in x.next).map(x => `${esc(x.p.name)}: ${label(x.p[k])} ← <b>${label(x.next[k])}</b>`), m$ = v => (v != null ? fmt(v) : 'فاضي');
+  const back = openModal(`<h2>📌 تثبيت الجرد كنقطة بداية ${closeBtn}</h2>
+    ${errors.length ? `<div class="warn"><p><b>${errors.length} غلط لازم يتصلّح بالملف أول. ما انحفظ إشي:</b></p>${errors.slice(0, 60).map(e => `<p>${esc(e)}</p>`).join('')}</div>` : `
+    ${again ? `<p class="alert">هالملف تثبّت من قبل (${dtm(again.at)}).</p>` : ''}
+    <div class="item"><b>${counted.length} صنف معدود</b> · ${qtyFmt(+counted.reduce((a, x) => a + x.count, 0).toFixed(3))} وحدة<br>راس المال بالكلفة: <b class="num">${fmt(cost)}</b>${noCost.length ? `<br><span class="down">${noCost.length} صنف بدون كلفة ومش داخل بالرقم</span>` : ''}</div>
+    ${li('سعر بيع بيتغيّر', ch('price_fils', m$))}${li('كلفة بتتغيّر', ch('cost_fils', m$))}${li('باركود جديد', [...items, ...fresh].filter(x => x.add.length).map(x => `${esc(x.p?.name ?? x.name)}: <span class="num">${x.add.map(esc).join('، ')}</span>`))}${li('اسم بيتغيّر', ch('name', esc))}${li('قسم بيتغيّر', ch('category', catName))}${li('صنف جديد', fresh.map(f => esc(f.name)))}
+    ${li('بدون كلفة', noCost.map(x => esc(x.p?.name ?? x.name)))}${li('ما انعدّ بالملف، بيضل عدده الحالي', left.map(p => esc(p.name)))}${li('انتبه', notes.map(esc))}
+    <form id="bf"><label>متى خلص العدّ؟ (اللي انباع بعده بينخصم لحاله)</label><div class="row"><input name="bt" type="datetime-local" required style="flex:1"><button type="button" id="bnow" style="flex:none">هلأ</button></div>
+    <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px;width:100%">ثبّت</button></form>`}`, m => {
+    const f = m.querySelector('#bf'); if (!f) return;
+    const local = t => new Date(t - new Date(t).getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+    m.querySelector('#bnow').onclick = () => { f.bt.value = local(Date.now()); };
+    f.addEventListener('submit', async e => {
+      e.preventDefault(); const btn = f.querySelector('.btn-primary'), say = t => { const w = f.querySelector('.warn'); w.hidden = false; w.textContent = t; }; if (btn.disabled) return;
+      const typed = new Date(f.bt.value).getTime(), t = Math.min(typed + 59999, Date.now()); if (!typed || typed > Date.now() + 6e4) return say('الوقت لازم يكون قبل هلأ');
+      if (d.at && t < Date.parse(d.at) - 6e4) return say(`الورقة نزلت ${dtm(d.at)}، فالعدّ لازم يكون بعدها`);
+      if (!(await askPin('تثبيت نقطة البداية', `${counted.length} صنف، بالكلفة <b class="num">${fmt(cost)}</b>. الأرقام القديمة بتضل بالسجل.`, 'ثبّت'))) return;
+      btn.disabled = true;
+      try {
+        await reload(); const at = new Date(t).toISOString(), now = nowISO(), moves = await db.all('stock_moves'), id = uuid(), ops = [], used = S.products.map(p => p.sku); let units = 0, newer = 0;
+        const count = (sku, n) => { const mine = moves.filter(v => v.sku === sku); if ((lastCount(mine)?.at || '') > at) newer++; units += n; ops.push({ store: 'stock_moves', value: { id: `${id}-${sku}`, at, sku, qty: +(n - stockOf(mine.filter(v => v.at <= at))).toFixed(3), reason: 'count', counted: n, base: id, shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() } }); };
+        for (const x of items) {
+          if (Object.keys(x.next).length || x.add.length) {
+            const cur = S.products.find(p => p.sku === x.p.sku); let v = { ...cur, ...x.next }; for (const c of x.add) v = withCode(v, c); v.updatedAt = now;
+            const pick = p => ({ name: p.name, price_fils: p.price_fils, cost_fils: p.cost_fils ?? null, barcode: p.barcode, more: p.more_barcodes });
+            ops.push({ store: 'products', value: v }, logEvent('product_edit', { sku: cur.sku, from: 'baseline', before: pick(cur), after: pick(v) }));
+          }
+          if (x.count != null) count(x.p.sku, x.count);
+        }
+        for (const x of fresh) {
+          const sku = nextSku(used); used.push(sku); const cat = x.cat === 'supply' ? 'other' : x.cat;
+          ops.push({ store: 'products', value: { sku, name: x.name, category: cat, department: DEPT_OF(cat), price_fils: x.price, cost_fils: x.cost, barcode: x.add[0] || null, ...(x.add.length > 1 ? { more_barcodes: x.add.slice(1) } : {}), status: x.cat === 'supply' ? 'supply' : 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: now } }, logEvent('product_add', { sku, from: 'baseline', before: null, after: { name: x.name, price_fils: x.price, barcode: x.add[0] || null } }));
+          if (x.count != null) count(sku, x.count);
+        }
+        ops.push(logEvent('baseline', { id, file: hash, at, counted: counted.length, units: +units.toFixed(3), costFils: cost, noCost: noCost.length }));
+        await db.putMany(ops); await reload(); closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
+        toast(`تثبّت الجرد: ${counted.length} صنف${newer ? `. ${newer} صنف انعدّ بعد هالوقت وبيضل عدده الأحدث` : ''}`);
+      } catch (err) { btn.disabled = false; say(`ما انحفظ إشي. جرّب كمان مرة (${errText(err)})`); }
+    });
+  });
+}
+
 function countSections(list = S.products.filter(canCount)) {
   const g = pickCats().map(c => ({ id: c.id, name: c.name, items: list.filter(p => p.status !== 'supply' && p.category === c.id) }));
   const known = new Set(g.map(x => x.id)); g.find(x => x.id === 'other').items.push(...list.filter(p => p.status !== 'supply' && !known.has(p.category)));
@@ -2608,6 +2805,7 @@ function countSections(list = S.products.filter(canCount)) {
 
 /* ---------- who did what (change log) ---------- */
 const EVENT_NAME = {
+  draft_clear: '🗑️ مسح إدخال قبل الحفظ', baseline: '📌 نقطة بداية للجرد',
   pack_open: '🚬 فتح باكيت للفرط', pack_unopen: 'إلغاء فتح باكيت', shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', expense_void: 'إلغاء مصروف', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
   product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل', item_join: '🔗 دمج صنفين',
@@ -2622,6 +2820,8 @@ function eventText(e) {
     case 'product_edit': case 'product_add': return `${nm(d.sku)}${d.from === 'stock_count' ? ' (من الجرد)' : ''}: ${[ch(d.before, d.after, 'barcode') && 'باركود ' + ch(d.before, d.after, 'barcode'), ch(d.before, d.after, 'price_fils', money) && 'سعر ' + ch(d.before, d.after, 'price_fils', money), ch(d.before, d.after, 'cost_fils', money) && 'تكلفة ' + ch(d.before, d.after, 'cost_fils', money)].filter(Boolean).join('، ') || (d.after ? `سعر ${money(d.after.price_fils)}${d.after.barcode ? '، باركود ' + esc(d.after.barcode) : ''}` : '')}`;
     case 'barcode_link': return `${nm(d.sku)}: ${esc(d.barcode)}${d.extra ? ' (باركود ثاني)' : ''}${d.previous ? ` (كان ${esc(d.previous)})` : ''}`;
     case 'item_join': return `${esc(d.name)} ← ${esc(d.intoName)} (العدد ${qtyFmt(d.counted)})`;
+    case 'draft_clear': return `${esc(d.what)}: ${(d.items || []).map(esc).join('، ')}`;
+    case 'baseline': return `${d.counted} صنف · ${qtyFmt(d.units)} وحدة · بالكلفة ${fmt(d.costFils)} · العدّ ${dtm(d.at)}`;
     case 'stock_count': return (d.items || []).map(i => `${nm(i.sku)} = ${qtyFmt(i.counted)}`).join('، ');
     case 'purchase': return `${d.supplier ? esc(d.supplier) + ' ' : ''}${fmt(d.totalFils)} ${PAID_NAME[d.paidFrom] ?? ''}`;
     case 'expense': return `${fmt(d.amountFils)} ${EXPENSE_KINDS.find(k => k[0] === d.kind)?.[1] ?? ''}`;
@@ -2763,7 +2963,7 @@ function sortCat(id, clash, after) {
       await saveCats(SHOP.cats.map(c => (c.id === id ? { ...c, name: v } : c)), { what: 'rename', before: catName(id), name: v }); closeModal(back); after();
     });
     m.querySelector('#c-del')?.addEventListener('click', async () => {
-      if (!(await confirmModal('شيل القسم', `${inside.size ? `${inside.size} صنف رح يرجعوا لقسم أخرى. ` : ''}الأصناف نفسها وأسعارها ما بتنمسح.`, 'شيل القسم', true))) return;
+      if (!(await askPin('شيل القسم', `${inside.size ? `${inside.size} صنف رح يرجعوا لقسم أخرى. ` : ''}الأصناف نفسها وأسعارها ما بتنمسح.`, 'شيل القسم'))) return;
       const moving = S.products.filter(p => p.category === id).map(p => ({ sku: p.sku, to: 'other' }));
       await saveCats(SHOP.cats.map(c => (c.id === id ? { ...c, removed: true } : c)), { what: 'remove', name: catName(id) }, moving); closeModal(back); after();
     });
@@ -2779,9 +2979,9 @@ function adminShop(body) {
     <h3>☕ تكاليف الساخن</h3>
     <div class="row"><div><label>الكاسة الكرتون (دينار)</label><input name="cup" inputmode="decimal" class="num" value="${HOT().cupFils ?? SHOP.coffee?.cupFils ?? '' ? fmt(HOT().cupFils ?? SHOP.coffee?.cupFils) : ''}" placeholder="${cupItem()?.cost_fils != null ? fmt(cupItem().cost_fils) : 'مثلاً 0.030'}" autocomplete="off"></div>
       <div><label>كيلو السكر بيكفي كم كاسة</label><input name="sugar" inputmode="numeric" class="num" value="${sugarPer() ?? ''}" placeholder="مثلاً 100" autocomplete="off"></div></div>
-    <p class="muted" style="font-size:.8rem">كل مشروب: المادة تبعته (من مواد القهوة المشتراة) وكم كاسة بتعمل الوحدة (الكيلو أو العلبة). فاضي = لسا مش معروف.</p>
+    <p class="muted" style="font-size:.8rem">كل مشروب: المادة تبعته (من مواد القهوة المشتراة) وكم كاسة بتعمل الوحدة (كيلو البن، أو العلبة). فاضي = لسا مش معروف.</p>
     <table class="ptable"><tr><th>المشروب</th><th>المادة</th><th>كاسة/وحدة</th></tr>
-    ${S.products.filter(p => isHotDrink(p) && p.status !== 'inactive').map(p => { const { mat, per } = recipeOf(p);
+    ${S.products.filter(p => isHotDrink(p) && p.status !== 'inactive').map(p => { const { mat, said: per } = recipeOf(p);
       return `<tr><td>${esc(p.name)}</td><td><select name="mat-${p.sku}"><option value="">—</option>${supplies().filter(x => !CUP_RE.test(x.name) && !SUGAR_RE.test(x.name)).map(x => `<option value="${x.sku}" ${mat?.sku === x.sku ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
         <td><input name="per-${p.sku}" inputmode="numeric" class="num" value="${per ?? ''}" style="max-width:70px" autocomplete="off"></td></tr>`; }).join('')}</table>
     <button class="btn-primary btn-big" style="margin-top:12px">حفظ</button></form>`;
@@ -2936,6 +3136,8 @@ function editProduct(p, after) {
       if (p?.barcode && !barcode) return say('الباركود الأول ما بينشطب. اكتب الجديد مكانه، أو رجّع القديم: ' + p.barcode);
       if (gone.length && !unlocked) return say('الباركود المحفوظ ما بيتغيّر إلا بكلمة سر فاتح الشفت: اكبس 🔒 تغيير');
       if (gone.length && !(await confirmModal('تغيير باركود', `الباركود <b class="num">${gone.map(esc).join('، ')}</b> رح يتغيّر عند ${esc(p.name)}${barcode !== p.barcode ? ` ويصير <b class="num">${esc(barcode)}</b>` : ''}. متأكد؟`, 'غيّره', true))) return;
+      const wiped = !p ? [] : [p.price_fils != null && price == null && `سعر البيع ${fmt(p.price_fils)}`, p.cost_fils != null && cost == null && `التكلفة ${fmt(p.cost_fils)}`, p.pair_fils && pair === null && `سعر السيجارتين ${fmt(p.pair_fils)}`, form.elements.status.value === 'inactive' && p.status !== 'inactive' && 'الصنف من شاشة البيع (إيقاف)'].filter(Boolean);
+      if (wiped.length && !(await askPin('حذف معلومة', `من <b>${esc(p.name)}</b> رح ينشال: ${wiped.map(esc).join('، ')}`, 'احذف'))) return;
       btn.disabled = true;
       try {
         const category = form.category.value, sku = p?.sku ?? nextSku();
@@ -3032,6 +3234,7 @@ function adminUsers(body) {
     if (tg) {
       const u = S.users.find(x => x.id === tg.dataset.toggle);
       if (u.role === 'owner' && u.active && activeOwners().length === 1) { toast('لازم يضل مالك واحد على الأقل', true); return; }
+      if (u.active && !(await askPin('إيقاف حساب', `<b>${esc(u.name)}</b> ما رح يقدر يدخل. معلوماته القديمة بتضل.`, 'إيقاف'))) return;
       await db.putMany([{ store: 'users', value: { ...u, active: !u.active, updatedAt: nowISO() } }, logEvent('user_toggle', { name: u.name, active: !u.active })]);
       await reload(); adminUsers(body); return;
     }
@@ -3073,6 +3276,7 @@ async function adminCustomers(body) {
     const tg = e.target.closest('[data-tog]');
     if (tg) {
       const c = S.customers.find(x => x.id === tg.dataset.tog);
+      if (c.active && !(await askPin('إيقاف زبون', `<b>${esc(c.name)}</b> بيتوقف، ودينه وحركاته بتضل.`, 'إيقاف'))) return;
       await db.putMany([{ store: 'customers', value: { ...c, active: !c.active } }, logEvent('customer_toggle', { name: c.name, active: !c.active })]);
       await reload(); adminCustomers(body); return;
     }
@@ -3170,7 +3374,7 @@ function adminCloud(outer) {
     if (!body.parentElement.querySelector('#cl-staff').childElementCount && !acc.staff) staffLinkSection(body.parentElement.querySelector('#cl-staff'));
     body.querySelector('#cl-now').onclick = async () => { const n = await sync.syncNow(); if (n) await onCloudChanges(); };
     body.querySelector('#cl-out').onclick = async () => {
-      if (!(await confirmModal('فصل عن السحابة', 'المعلومات بتضل على الجهاز، بس ما رح تنحفظ بالسحابة لحد ما ترجع تربطه.', 'فصل', true))) return;
+      if (!(await askPin('فصل عن السحابة', 'المعلومات بتضل على الجهاز، بس ما رح تنحفظ بالسحابة لحد ما ترجع تربطه.', 'فصل'))) return;
       sync.signOut();
     };
   };
@@ -3195,7 +3399,7 @@ async function importLegacy(text) {
   if (bean) {
     const last = d.purchases.filter(b => b.lines.some(l => l.sku === '@bean')).sort((a, b) => b.at.localeCompare(a.at))[0];
     const line = last?.lines.find(l => l.sku === '@bean');
-    if (line && !(bean.last_bought_at > last.at)) { bean.cost_fils = Math.round(line.totalFils / line.qty); bean.last_bought_at = last.at; }
+    if (line && !(bean.last_bought_at > last.at)) { bean.cost_fils = Math.round(line.totalFils / line.qty * BAG_KG); bean.last_bought_at = last.at; }
     bean.updatedAt = nowISO();
     ops.push({ store: 'products', value: bean });
   }
@@ -3244,7 +3448,8 @@ function restoreFlow(hasData) {
     if (!db.isBackup(dump)) { toast('الملف مش نسخة احتياطية من هُفهف', true); return; }
     const body = `النسخة فيها ${dump.sales.length} فاتورة، ${dump.users.length} مستخدم، ${dump.products.length} صنف، ${dump.shifts.length} شفت.`
       + (hasData ? '<br><b>كل البيانات الموجودة على هذا الجهاز رح تنمسح وتنستبدل.</b>' : '');
-    if (!(await confirmModal('استرجاع نسخة', body, 'استرجاع', hasData))) return;
+    if (!(await (hasData ? askPin('استرجاع نسخة', body + '<br>أول إشي بتنزل نسخة من الموجود هلأ عشان ما يضيع إشي.', 'استرجاع') : confirmModal('استرجاع نسخة', body, 'استرجاع')))) return;
+    if (hasData) download(`hufhuf-before-restore-${dayOf(nowISO())}.json`, JSON.stringify(await db.dumpAll()), 'application/json');
     await restoreDump(dump);
   };
   input.click();

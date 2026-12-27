@@ -114,6 +114,26 @@ export async function readPurchase(buf) {
   return { supplier: str(meta.supplier), no: str(meta.no), date, note: str(meta.note), totalFils: total, lines };
 }
 
+// The filled count sheet → { at, rows } exactly as typed; the app decides what each cell means.
+const COUNT = { sku: 'رقم الصنف', barcode: 'الباركود', more: 'باركود ثاني', name: 'الصنف', cat: 'القسم', cost: 'سعر التكلفة', price: 'سعر البيع', count: 'الموجود', oBarcode: 'أصل الباركود', oName: 'أصل الاسم', oCat: 'أصل القسم', oCost: 'أصل التكلفة', oPrice: 'أصل البيع' };
+export async function readCount(buf) {
+  for (const s of await readSheets(buf)) for (const [head, cells] of s.rows) {
+    const col = {}; for (const k in COUNT) for (const [c, x] of cells) if (typeof x === 'string' && norm(x) === norm(COUNT[k])) col[k] = c;
+    if (!col.sku || !col.name || !col.count) continue;
+    const missing = Object.keys(COUNT).filter(k => !col[k]); if (missing.length) throw new Error(`ناقص عمود من الورقة: ${missing.map(k => COUNT[k]).join('، ')}. لا تحذفوا أعمدة`);
+    const at = [...(s.rows.get(1)?.values() || [])].find(x => /^\d{4}-\d\d-\d\dT/.test(x)) || null, rows = [], str = x => (x == null ? null : String(x).trim());
+    for (const [r, c] of s.rows) {
+      if (r <= head || (c.size === 1 && c.has(col.sku))) continue;
+      const g = k => c.get(col[k]) ?? null;
+      const row = { r, sku: str(g('sku')), barcode: code(g('barcode')), more: g('more') == null ? [] : (typeof g('more') === 'number' ? [code(g('more'))] : String(g('more')).split(/[\/،,\s]+/).filter(Boolean)), name: str(g('name')), cat: str(g('cat')), cost: g('cost'), price: g('price'), count: g('count'), o: { barcode: code(g('oBarcode')), name: str(g('oName')), cat: str(g('oCat')), cost: g('oCost'), price: g('oPrice') } };
+      if (row.sku || row.name || [row.count, row.cost, row.price, row.barcode].some(v => v != null)) rows.push(row);
+    }
+    if (!rows.length) throw new Error('الورقة فاضية');
+    return { at, rows };
+  }
+  throw new Error('هاد مش ملف الجرد. نزّله من 📤 إكسل بشاشة المطابقة وعبّيه');
+}
+
 /* ---- writing: one right-to-left sheet, for the stock count ---- */
 const crcT = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc32 = u => { let c = 0xFFFFFFFF; for (const b of u) c = crcT[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
@@ -131,20 +151,20 @@ function zip(files) { // stored, not compressed: small files, and every phone ca
 }
 const X = s => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 // rows: arrays of text | number | null | { f: formula, v: its value now }. Text (barcodes too) stays text.
-export function writeSheet(name, rows, { widths = [], bold = new Set(), head = 0 } = {}) {
+export function writeSheet(name, rows, { widths = [], bold = new Set(), head = 0, text = new Set(), fill = new Set(), hide = new Set() } = {}) {
   const H = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n', M = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', P = 'http://schemas.openxmlformats.org/package/2006';
   const cell = (v, c, r, s) => { const ref = String.fromCharCode(65 + c) + (r + 1);
     if (v == null || v === '') return `<c r="${ref}" s="${s}"/>`;
     if (typeof v === 'object') return `<c r="${ref}" s="${s}"${typeof v.v === 'number' ? '' : ' t="str"'}><f>${X(v.f)}</f><v>${X(v.v)}</v></c>`;
     return typeof v === 'number' ? `<c r="${ref}" s="${s}"><v>${v}</v></c>` : `<c r="${ref}" s="${s}" t="inlineStr"><is><t>${X(v)}</t></is></c>`; };
   const sheet = `${H}<worksheet xmlns="${M}"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView rightToLeft="1" workbookViewId="0">${head ? `<pane ySplit="${head}" topLeftCell="A${head + 1}" activePane="bottomLeft" state="frozen"/>` : ''}</sheetView></sheetViews>
-<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${rows.map((row, r) => `<row r="${r + 1}">${row.map((v, c) => cell(v, c, r, bold.has(r) ? 1 : 2)).join('')}</row>`).join('')}</sheetData><pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/></worksheet>`;
+<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"${hide.has(i) ? ' hidden="1"' : ''}/>`).join('')}</cols><sheetData>${rows.map((row, r) => `<row r="${r + 1}">${row.map((v, c) => cell(v, c, r, bold.has(r) ? 1 : r < head ? 0 : text.has(c) ? 3 : fill.has(c) ? 4 : 2)).join('')}</row>`).join('')}</sheetData><pageSetup paperSize="9" orientation="portrait" fitToWidth="1" fitToHeight="0"/></worksheet>`;
   return zip([
     ['[Content_Types].xml', `${H}<Types xmlns="${P}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`],
     ['_rels/.rels', `${H}<Relationships xmlns="${P}/relationships"><Relationship Id="rId1" Type="${R}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
     ['xl/workbook.xml', `${H}<workbook xmlns="${M}" xmlns:r="${R}"><sheets><sheet name="${X(name)}" sheetId="1" r:id="rId1"/></sheets>${head ? `<definedNames><definedName name="_xlnm.Print_Titles" localSheetId="0">'${X(name)}'!$${head}:$${head}</definedName></definedNames>` : ''}</workbook>`],
     ['xl/_rels/workbook.xml.rels', `${H}<Relationships xmlns="${P}/relationships"><Relationship Id="rId1" Type="${R}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="${R}/styles" Target="styles.xml"/></Relationships>`],
-    ['xl/styles.xml', `${H}<styleSheet xmlns="${M}"><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF1E7DA"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="3"><xf xfId="0"/><xf xfId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/><xf xfId="0" borderId="1" applyBorder="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+    ['xl/styles.xml', `${H}<styleSheet xmlns="${M}"><fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><name val="Arial"/></font></fonts><fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF1E7DA"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF9D6"/></patternFill></fill></fills><borders count="2"><border/><border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/></border></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="5"><xf xfId="0"/><xf xfId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1"/><xf xfId="0" borderId="1" applyBorder="1"/><xf xfId="0" numFmtId="49" fillId="3" borderId="1" applyNumberFormat="1" applyFill="1" applyBorder="1"/><xf xfId="0" fillId="3" borderId="1" applyFill="1" applyBorder="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
     ['xl/worksheets/sheet1.xml', sheet],
   ]);
 }
