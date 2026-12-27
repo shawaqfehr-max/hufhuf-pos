@@ -1818,7 +1818,7 @@ function purchaseLine(p, barcode = null, was = null) {
         m.querySelector('#kq').hidden = !kilo || !!per;
         f.qty.placeholder = byBag() ? 'مثلاً 6' : kilo ? '0.25 = ربع، أو 250غ' : '';
         if (byBag()) {
-          const n = q && bagFor(q), cups = n ? Math.round(n * BAG_KG * CUPS_PER_KG) : 0;
+          const n = q && bagFor(q, f.qty.value), cups = n ? Math.round(n * BAG_KG * CUPS_PER_KG) : 0;
           m.querySelector('#unit').innerHTML = n ? `<b class="num">${qtyFmt(n)}</b> كيس ربع = ${qtyFmt(+(n * BAG_KG).toFixed(3))} كيلو${t ? ` · الكيس بـ <b class="num">${fmt(Math.round(t / n))}</b>` : ''} · بيطلع تقريباً <b class="num">${cups}</b> كاسة${t ? ` · بن الكاسة بـ <b class="num">${fmt(Math.round(t / cups))}</b>` : ''}` : 'اكتب عدد أكياس الربع. إذا بدك بالوزن اكتب 250غ';
           return;
         }
@@ -1837,7 +1837,7 @@ function purchaseLine(p, barcode = null, was = null) {
         if (!isKiloItem(p) && [f.qty.value, f.per.value].some(v => /^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(v))) return say('اكتب العدد بدون فاصلة، مثلاً 1000');
         const per = byKilo() ? null : parseQty(f.per.value); if (!byKilo() && f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
         const boxes = parseQty(f.qty.value); if (!boxes) return say(per ? 'اكتب كم علبة' : 'اكتب الكمية، مثلاً 10');
-        const qty = byBag() ? bagFor(boxes) : per ? boxes * per : boxes;
+        const qty = byBag() ? bagFor(boxes, f.qty.value) : per ? boxes * per : boxes;
         if (byBag() && !Number.isInteger(qty)) return say('البن بينسجّل أكياس ربع كاملة، مثلاً 6');
         if (isNew && !forSale && CUP_RE.test(f.elements.name.value)) { const cup = await ensureCup(); next = cup; was = { qty: f.qty.value, total: f.total.value, per: f.per.value }; closeModal(b0); return; }
         const total = parseJOD(f.total.value); if (total === null) return say('اكتب المبلغ بالدينار، مثلاً 25.000');
@@ -1895,7 +1895,7 @@ const sugarItem = () => newest(supplies().filter(p => SUGAR_RE.test(p.name) && !
 const isBean = p => p?.status === 'supply' && COFFEE_RE.test(p.name) && !CUP_RE.test(p.name) && !SUGAR_RE.test(p.name);
 const BAG_KG = 0.25; // coffee is bought and counted in closed quarter-kilo bags; the open bag is a buffer and is never counted
 const near = (p, d) => (d != null && isBean(p) && Math.abs(d) < 1 ? 0 : d); // less than one bag = the open one
-const bagFor = n => (Number.isInteger(n) ? n : +(n / BAG_KG).toFixed(3)); // a whole number is bags, "1.5" or "250 g" is a weight
+const bagFor = (n, raw) => (Number.isInteger(n) && !/[غجg]/i.test(raw) ? n : +(n / BAG_KG).toFixed(3)); // a whole number is bags; "1.5" is kilos and "1000 g" is grams
 const isKiloItem = p => !!p?.by_weight || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
 const isHotDrink = p => p && p.status !== 'supply' && p.category === 'hot';
 const HOT = () => SHOP.hot || {};
@@ -2741,9 +2741,10 @@ async function planBaseline(d) {
   return { errors, notes, items, fresh };
 }
 function openBaseline(after) {
-  const input = document.createElement('input'); input.type = 'file'; input.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  const input = document.createElement('input'); input.type = 'file'; input.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'; input.id = 'basefile'; input.hidden = true;
+  document.getElementById('basefile')?.remove(); document.body.append(input); // iPhone needs it in the page
   input.onchange = async () => {
-    const file = input.files[0]; if (!file) return;
+    const file = input.files[0]; input.remove(); if (!file) return;
     let d, plan; const buf = await file.arrayBuffer();
     try { d = await readCount(buf); plan = await planBaseline(d); } catch (e) { toast(/[\u0600-\u06FF]/.test(e.message) ? e.message : 'ما قدرت أقرا الملف', true); return; }
     showBaseline(d, plan, [...new Uint8Array(await crypto.subtle.digest('SHA-256', buf))].slice(0, 8).map(b => b.toString(16).padStart(2, '0')).join(''), after);
@@ -2753,6 +2754,8 @@ function openBaseline(after) {
 async function showBaseline(d, { errors, notes, items, fresh }, hash, after) {
   const counted = [...items, ...fresh].filter(x => x.count != null), left = S.products.filter(canCount).filter(p => !items.some(x => x.p.sku === p.sku && x.count != null));
   const costOf = x => x.next?.cost_fils ?? (x.p ? x.p.cost_fils : x.cost), cost = counted.reduce((a, x) => a + Math.round(x.count * (costOf(x) ?? 0)), 0), noCost = counted.filter(x => x.count && costOf(x) == null);
+  const edited = fresh.length + items.filter(x => Object.keys(x.next).length || x.add.length).length;
+  if (!errors.length && !counted.length) { if (!edited) { toast('ما في إشي معبّى بالملف. عبّوا خانة "الموجود"', true); return; } notes.unshift('ما في ولا عدد بالملف: رح تنحفظ التعديلات بس، ونقطة البداية ما بتتغيّر'); }
   const again = (await db.all('events')).find(e => e.type === 'baseline' && e.data.file === hash), li = (t, a) => (a.length ? `<details style="margin-top:6px"><summary>${t}: <b>${a.length}</b></summary>${a.map(x => `<div class="muted" style="font-size:.85rem">${x}</div>`).join('')}</details>` : '');
   const ch = (k, label) => items.filter(x => k in x.next).map(x => `${esc(x.p.name)}: ${label(x.p[k])} ← <b>${label(x.next[k])}</b>`), m$ = v => (v != null ? fmt(v) : 'فاضي');
   const back = openModal(`<h2>📌 تثبيت الجرد كنقطة بداية ${closeBtn}</h2>
@@ -2788,9 +2791,9 @@ async function showBaseline(d, { errors, notes, items, fresh }, hash, after) {
           ops.push({ store: 'products', value: { sku, name: x.name, category: cat, department: DEPT_OF(cat), price_fils: x.price, cost_fils: x.cost, barcode: x.add[0] || null, ...(x.add.length > 1 ? { more_barcodes: x.add.slice(1) } : {}), status: x.cat === 'supply' ? 'supply' : 'confirmed', units_per_pack: null, parent_sku: null, updatedAt: now } }, logEvent('product_add', { sku, from: 'baseline', before: null, after: { name: x.name, price_fils: x.price, barcode: x.add[0] || null } }));
           if (x.count != null) count(sku, x.count);
         }
-        ops.push(logEvent('baseline', { id, file: hash, at, counted: counted.length, units: +units.toFixed(3), costFils: cost, noCost: noCost.length }));
+        if (counted.length) ops.push(logEvent('baseline', { id, file: hash, at, counted: counted.length, units: +units.toFixed(3), costFils: cost, noCost: noCost.length }));
         await db.putMany(ops); await reload(); closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
-        toast(`تثبّت الجرد: ${counted.length} صنف${newer ? `. ${newer} صنف انعدّ بعد هالوقت وبيضل عدده الأحدث` : ''}`);
+        toast(!counted.length ? `انحفظت التعديلات (${edited}) بدون نقطة بداية جديدة` : `تثبّت الجرد: ${counted.length} صنف${newer ? `. ${newer} صنف انعدّ بعد هالوقت وبيضل عدده الأحدث` : ''}`);
       } catch (err) { btn.disabled = false; say(`ما انحفظ إشي. جرّب كمان مرة (${errText(err)})`); }
     });
   });
