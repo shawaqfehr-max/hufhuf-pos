@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 31; // same number as VERSION in sw.js
+const APP_V = 32; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -390,7 +390,14 @@ function renderLogin() {
   pinInput = bindKeypad(card, async (pin, reset) => {
     const u = S.users.find(x => x.id === sel);
     if (!u) { toast('اختار اسمك أول', true); return; }
-    if (!(await checkPin(u, pin))) { reset(); toast('الرقم غلط', true); return; }
+    // Five wrong tries on one name: wait, longer each time, so a number cannot be guessed by trying them all.
+    const TRY = `hufhuf-try-${u.id}`, tr = kept(TRY) || { n: 0, until: 0 };
+    if (tr.until > Date.now()) { reset(); toast(`محاولات كثيرة. استنى ${Math.ceil((tr.until - Date.now()) / 1000)} ثانية`, true); return; }
+    if (!(await checkPin(u, pin))) {
+      const n = tr.n + 1; keep(TRY, { n, until: n >= 5 ? Date.now() + Math.min(900, 30 * 2 ** (n - 5)) * 1000 : 0 });
+      reset(); toast(n >= 5 ? 'الرقم غلط خمس مرات أو أكثر. استنى شوي وجرّب' : 'الرقم غلط', true); return;
+    }
+    keep(TRY, null);
     // The shared account: who is it now? Asked before anything opens, so every shift, sale and move carries a person's name.
     let person = null;
     if (u.askName) {
@@ -711,8 +718,19 @@ window.addEventListener('offline', () => S.screen === 'pos' && $('.net')?.classL
 /* ---------- barcode: keyboard-wedge scanners type fast and end with Enter ---------- */
 let scanBuf = '', scanLast = 0;
 document.addEventListener('keydown', e => {
-  if (e.target?.dataset && 'scanTarget' in e.target.dataset) return; // barcode fields take scans directly
   const t = performance.now();
+  if (e.target?.dataset && 'scanTarget' in e.target.dataset) { // barcode fields take scans directly, but a scan is never glued to the code already there
+    const el = e.target;
+    if (e.key === 'Enter') {
+      if (scanBuf.length >= 4 && t - scanLast < 80 && el.value.endsWith(scanBuf) && el.value.length > scanBuf.length) {
+        e.preventDefault(); e.stopPropagation(); const code = scanBuf;
+        el.value = el.value.slice(0, -code.length); el.dispatchEvent(new Event('input', { bubbles: true }));
+        handleScan(code);
+      }
+      scanBuf = '';
+    } else if (e.key.length === 1) { if (t - scanLast > 80) scanBuf = ''; scanBuf += e.key; scanLast = t; }
+    return;
+  }
   if (e.key === 'Enter') {
     if (scanBuf.length >= 4 && t - scanLast < 80) {
       e.preventDefault();
@@ -1397,11 +1415,12 @@ async function openInvoiceFile(text, after) {
 
 // Find each line's item in the shop's list. Items the shop added itself may carry a slightly different name in the file,
 // so a similar one among them is asked about; a new item is only made when nothing the shop added looks like it.
+const into = p => (p?.merged_into && S.products.find(x => x.sku === p.merged_into)) || p;
 function matchLines(lines) {
   const SUPPLY = norm('مواد'), builtIn = new Set(SEED_PRODUCTS.map(p => p.sku));
   for (const l of lines) {
     if (l.sku && S.products.some(p => p.sku === l.sku)) continue;
-    const coded = l.barcode ? byCode(l.barcode) : null, p = coded || S.products.find(x => !isLoose(x) && norm(x.name) === norm(l.label));
+    const coded = l.barcode ? byCode(l.barcode) : null, p = into(coded || S.products.find(x => !isLoose(x) && norm(x.name) === norm(l.label)));
     l.supply = l.cat ? norm(l.cat).startsWith(SUPPLY) : false;
     const sect = l.cat && !l.supply ? pickCats().find(c => norm(c.name) === norm(l.cat)) : null;
     if (l.cat || !l.category) l.category = l.supply ? 'hot' : sect?.id || 'other';
@@ -1626,7 +1645,7 @@ function openPurchase(after, inv = null, draft = null) {
         const moves = await db.all('stock_moves');
         for (const [sku, t] of sum) {
           const mine = moves.filter(v => v.sku === sku), before = mine.filter(v => v.at < at), counted = mine.filter(v => v.reason === 'count' && v.at > at).sort((a, b) => a.at.localeCompare(b.at))[0];
-          const bal = +before.reduce((a, v) => a + v.qty, 0).toFixed(3);
+          const bal = stockOf(before);
           if (counted) ops.push({ store: 'stock_moves', value: { id: `${recId}-late-${sku}`, at: counted.at, sku, qty: -t.qty, kind: 'purchase_late', refId: rec.id } });
           else if (bal < 0 && !before.some(v => v.reason === 'count' || v.kind === 'purchase')) ops.push({ store: 'stock_moves', value: { id: `${recId}-zero-${sku}`, at: new Date(new Date(at) - 1).toISOString(), sku, qty: -bal, kind: 'opening', refId: rec.id } });
         }
@@ -1814,14 +1833,21 @@ function lineCost(l) {
   return { costFils: drinkCost(p).total ?? p.cost_fils ?? null, uses };
 }
 
+// What is on the shelf = the last count + whatever moved after it. So two phones counting the same item, or a sale
+// that reaches us late, cannot change a number somebody counted by hand.
+const lastCount = moves => moves.reduce((a, m) => (m.reason === 'count' && m.counted != null && (!a || m.at > a.at || (m.at === a.at && m.id > a.id)) ? m : a), null);
+function stockOf(moves) {
+  const c = lastCount(moves);
+  return +moves.reduce((a, m) => a + (!c || m.at > c.at ? m.qty : 0), c ? c.counted : 0).toFixed(3);
+}
 async function stockLevels() {
-  const lv = new Map();
-  for (const m of await db.all('stock_moves')) {
-    const r = lv.get(m.sku) || { qty: 0, counted: false, known: false, lastCountAt: null };
-    r.qty += m.qty;
+  const lv = new Map(), by = new Map();
+  for (const m of await db.all('stock_moves')) { if (by.has(m.sku)) by.get(m.sku).push(m); else by.set(m.sku, [m]); }
+  for (const [sku, moves] of by) for (const m of moves) {
+    const r = lv.get(sku) || { qty: stockOf(moves), counted: false, known: false, lastCountAt: null };
     if (m.reason === 'count') { r.counted = true; if (!r.lastCountAt || m.at > r.lastCountAt) r.lastCountAt = m.at; }
     if (r.counted || m.kind === 'purchase' || (m.kind === 'opened' && m.qty > 0)) r.known = true; // a number to rely on: a count, or a purchase entered in the system
-    lv.set(m.sku, r);
+    lv.set(sku, r);
   }
   return lv;
 }
@@ -1842,6 +1868,32 @@ function parseCount(v) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+// The same goods entered as two items ("Lays" and "ليز"): one stays, with its barcode, name and price untouched. The other is
+// stopped (not deleted), its stock moves over, and the person says how many there really are. Old sales stay as they were.
+async function joinItems(fromSku, toSku, typed = []) {
+  await reload();
+  const a = S.products.find(p => p.sku === fromSku), b = S.products.find(p => p.sku === toSku), lv = await stockLevels();
+  if (!a || !b || a === b) return false;
+  const kid = S.products.find(p => p.open_from === a.sku);
+  if (isLoose(a) || isLoose(b) || a.status === 'supply' || b.status === 'supply' || !visible(b) || (kid && (lv.get(kid.sku)?.qty || 0) !== 0)) { toast('هالصنفين ما بينفع ندمجهم من هون (فرط أو مواد أو موقوف)', true); return false; }
+  const known = sku => (lv.get(sku)?.known ? qtyFmt(lv.get(sku).qty) : 'مش مسجّل'), said = typed.filter(t => t?.trim());
+  const v = await promptModal({ title: `دمج: بيضل "${b.name}"`, okText: 'ادمجهم',
+    label: `"${a.name}" بيتوقف، و"${b.name}" بيضل بنفس الاسم والباركود والسعر (${b.price_fils != null ? fmt(b.price_fils) : 'بدون سعر'}). بالنظام: ${known(a.sku)} و ${known(b.sku)}${said.length ? `. اللي كتبته: ${said.join(' و ')}` : ''}. كم حبة عندك منه هلأ بالمجموع؟`, value: said.length === 1 ? said[0] : '' });
+  if (v === null) return false;
+  const n = parseCount(v); if (n == null) { toast('اكتب عدد صحيح', true); return false; }
+  const at = nowISO(), later = new Date(Date.parse(at) + 1).toISOString(), id = uuid(), qa = lv.get(a.sku)?.qty || 0, both = lv.get(a.sku)?.known && lv.get(b.sku)?.known;
+  const who_ = { shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() }, mv = (part, sku, qty) => ({ store: 'stock_moves', value: { id: `${id}-${part}`, at, sku, qty, kind: 'merged', refId: id, ...who_ } });
+  const was = (lv.get(b.sku)?.qty || 0) + (both ? qa : 0);
+  await db.putMany([
+    { store: 'products', value: { ...a, status: 'inactive', merged_into: b.sku, updatedAt: at } },
+    ...(kid ? [{ store: 'products', value: { ...kid, status: 'inactive', updatedAt: at } }] : []),
+    ...(qa ? [mv('a', a.sku, -qa)] : []), ...(qa && both ? [mv('b', b.sku, qa)] : []),
+    { store: 'stock_moves', value: { id: `${id}-n`, at: later, sku: b.sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, ...who_ } },
+    logEvent('item_join', { sku: a.sku, name: a.name, into: b.sku, intoName: b.name, counted: n }),
+  ]);
+  await reload(); toast(`اندمجوا: ${b.name} = ${qtyFmt(n)}`); return true;
+}
+
 function adminStock(body, focus) {
   let sect = '', filter = 'all', lv = new Map(), pendingCode = null;
   const COUNT = `hufhuf-count-${S.user.id}`, draft = kept(COUNT);
@@ -1859,7 +1911,7 @@ function adminStock(body, focus) {
     <div class="warn" id="sbad" hidden></div>
     <button class="btn-primary btn-big" id="ssave" style="position:sticky;bottom:0">حفظ</button>`;
   const val = (sku, field, orig) => edits.get(sku)?.[field] ?? orig;
-  const hasBarcode = p => Boolean(String(val(p.sku, 'barcode', p.barcode ?? '')).trim());
+  const hasBarcode = p => Boolean(p.barcode || String(val(p.sku, 'barcode', '')).trim());
   const countable = canCount;
   body.querySelector('#ssec').innerHTML = '<option value="">كل الأقسام</option>' + countSections().map(g => `<option value="${g.id}">${esc(g.name)}</option>`).join('');
   const gap = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? '' : diffQty(+(n - r.qty).toFixed(3)); };
@@ -1889,7 +1941,7 @@ function adminStock(body, focus) {
           <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku)?.text)}" style="max-width:80px" autocomplete="off"><span class="num" data-gap="${p.sku}" style="flex:none;min-width:34px;text-align:center">${gap(p.sku)}</span>
         </div>
         ${isOpen ? `<div class="sdet">
-          <label>الباركود</label><div class="row"><input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', p.barcode ?? ''))}" autocomplete="off"><button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
+          <label>الباركود</label><div class="row">${p.barcode ? `<b class="num" style="flex:1;align-self:center">🔒 ${esc(p.barcode)}</b>` : `<input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', ''))}" autocomplete="off">`}<button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
           ${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].length ? `<p class="muted" style="font-size:.8rem">باركود ثاني: <span class="num">${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].map(esc).join('، ')}</span></p>` : ''}
           <div class="row">
             ${p.status === 'supply' ? '' : `<div><label>سعر البيع</label><input data-f="price" data-sku="${p.sku}" inputmode="decimal" class="num" value="${esc(val(p.sku, 'price', p.price_fils != null ? fmt(p.price_fils) : ''))}" autocomplete="off"></div>`}
@@ -1944,27 +1996,45 @@ function adminStock(body, focus) {
     const b = e.target.closest('[data-f]'); if (!b) return;
     filter = b.dataset.f; body.querySelectorAll('#sf [data-f]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw();
   });
+  let clashes = []; // [{ sku, code, owner }]: items held back because their barcode is on another item
+  const nameOf = sku => S.products.find(x => x.sku === sku)?.name ?? sku;
+  const facts = sku => { const p = S.products.find(x => x.sku === sku), r = lv.get(sku); return `<b>${esc(p?.name)}</b> <span class="muted">(بيع ${p?.price_fils != null ? fmt(p.price_fils) : '—'} · مخزون ${r?.known ? qtyFmt(r.qty) : 'مش مسجّل'})</span>`; };
+  const showHeld = (bad, saved) => {
+    const box = body.querySelector('#sbad'); box.hidden = !bad.length && !clashes.length; if (box.hidden) return;
+    box.innerHTML = `<p>${saved ? 'الباقي انحفظ ✓. ' : ''}ضل هدول، واللي كتبته فيهم موجود ما راح:</p>${bad.map(b => `<p>${esc(b)}</p>`).join('')}${clashes.map((c, i) => `<div class="item" style="color:var(--ink,#2b1d14)">
+      <p style="margin:0 0 6px">الباركود <b class="num">${esc(c.code)}</b> مربوط من قبل:</p>
+      <p style="margin:0">اللي عدّيته: ${facts(c.sku)}</p><p style="margin:0 0 8px">الباركود عند: ${facts(c.owner)}</p>
+      <div class="row"><button type="button" class="btn-primary" data-join="${i}">نفس الصنف، ادمجهم</button><button type="button" data-drop="${i}">مش نفسه، شيل الباركود</button></div></div>`).join('')}`;
+    box.scrollIntoView({ block: 'center' });
+  };
+  const forget = (sku, ...f) => { const e = { ...(edits.get(sku) || {}) }; for (const k of f) delete e[k]; if (Object.keys(e).length) edits.set(sku, e); else edits.delete(sku); stash(); };
+  body.querySelector('#sbad').addEventListener('click', async e => {
+    const b = e.target.closest('[data-join],[data-drop]'); if (!b) return;
+    const c = clashes[+(b.dataset.join ?? b.dataset.drop)]; if (!c) return;
+    if (b.dataset.drop != null) { forget(c.sku, 'barcode', 'more'); clashes = clashes.filter(x => x !== c); showHeld([], false); draw(); toast('انشال الباركود من هالصنف. اكبس حفظ عشان ينحفظ عدده'); return; }
+    if (await joinItems(c.sku, c.owner, [counts.get(c.sku)?.text, counts.get(c.owner)?.text])) {
+      counts.delete(c.sku); counts.delete(c.owner); edits.delete(c.sku); stash();
+      clashes = clashes.filter(x => x !== c); lv = await stockLevels(); showHeld([], false); draw(); if (S.screen === 'pos') renderGrid();
+    }
+  });
   body.querySelector('#ssave').onclick = async () => {
     const btn = body.querySelector('#ssave'), badBox = body.querySelector('#sbad'); if (btn.disabled) return;
     const stop = html => { btn.disabled = false; btn.textContent = 'حفظ'; badBox.hidden = false; badBox.innerHTML = html; badBox.scrollIntoView({ block: 'center' }); };
     btn.disabled = true; btn.textContent = 'عم نحفظ…'; badBox.hidden = true; // a second tap would add the difference twice
-    let counted = 0, changed = 0;
+    let counted = 0, changed = 0, held_ = [];
     try {
       await reload();
-      const at = nowISO(), ops = [], bad = [], moves = await db.all('stock_moves');
+      const at = nowISO(), ops = [], bad = [], moves = await db.all('stock_moves'), doneEdits = [], doneCounts = []; clashes = [];
       // A count belongs to the open shift; one done right after closing belongs to the shift that was just closed.
       const done = S.shift || (await db.all('shifts')).filter(s => s.closedAt > new Date(Date.now() - 3600e3).toISOString()).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0];
       const taken = new Map(S.products.flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
-      for (const [sku, e] of edits) if (e.barcode !== undefined) { const p = S.products.find(x => x.sku === sku); if (p?.barcode && taken.get(codeKey(p.barcode)) === sku) taken.delete(codeKey(p.barcode)); }
-      const nameOf = sku => S.products.find(x => x.sku === sku)?.name ?? sku;
       for (const [sku, e] of edits) {
         const p = S.products.find(x => x.sku === sku); if (!p) continue;
-        const next = { ...p };
-        const claim = code => { const k = codeKey(code), who = taken.get(k); if (who && who !== sku) { bad.push(`${p.name}: الباركود ${code} مربوط بـ ${nameOf(who)}`); return false; } taken.set(k, sku); return true; };
+        let next = { ...p };
+        const claim = code => { const k = codeKey(code), who = taken.get(k); if (who && who !== sku) { clashes.push({ sku, code, owner: who }); return false; } taken.set(k, sku); return true; };
         if (e.barcode !== undefined) {
-          const code = cleanCode(e.barcode) || null;
-          if (code && !claim(code)) continue;
-          next.barcode = code;
+          const code = cleanCode(e.barcode); // an empty box never removes a barcode, and one added meanwhile from another phone stays first
+          if (code) { if (!claim(code)) continue; next = withCode(next, code); }
         }
         if (e.more?.length) { if (!e.more.every(claim)) continue; for (const c of e.more) if (!hasCode(next, c)) next.more_barcodes = [...(next.more_barcodes || []), c]; }
         if (e.price !== undefined && p.status !== 'supply') {
@@ -1973,33 +2043,38 @@ function adminStock(body, focus) {
         }
         if (e.cost !== undefined && (boss() || p.cost_fils == null)) {
           const v = e.cost.trim();
-          if (!v) next.cost_fils = null;
-          else { const f = parseCost(v); if (f === null) { bad.push(`${p.name}: التكلفة "${v}" مش صحيحة، مثلاً 0.200 أو 4.800/24`); continue; } next.cost_fils = f; }
+          if (v) { const f = parseCost(v); if (f === null) { bad.push(`${p.name}: التكلفة "${v}" مش صحيحة، مثلاً 0.200 أو 4.800/24`); continue; } next.cost_fils = f; }
         }
         const same = k => JSON.stringify(next[k] ?? null) === JSON.stringify(p[k] ?? null);
         if (!['barcode', 'more_barcodes', 'price_fils', 'cost_fils'].every(same)) {
           next.updatedAt = at; ops.push({ store: 'products', value: next }); changed++;
-          ops.push(logEvent('product_edit', { sku, from: 'stock_count', before: { barcode: p.barcode, price_fils: p.price_fils, cost_fils: p.cost_fils ?? null }, after: { barcode: next.barcode, price_fils: next.price_fils, cost_fils: next.cost_fils ?? null } }));
+          ops.push(logEvent('product_edit', { sku, from: 'stock_count', before: { barcode: p.barcode, more: p.more_barcodes, price_fils: p.price_fils, cost_fils: p.cost_fils ?? null }, after: { barcode: next.barcode, more: next.more_barcodes, price_fils: next.price_fils, cost_fils: next.cost_fils ?? null } }));
         }
+        doneEdits.push([sku, e]);
       }
+      const held = new Set(clashes.map(c => c.sku)); // which item it really is must be decided first, then its count is saved
       for (const [sku, c] of counts) {
         const n = parseCount(c.text);
-        if (n === undefined) continue;
+        if (n === undefined || held.has(sku)) continue;
         if (n === null) { bad.push(`${nameOf(sku)}: العدد "${c.text}" مش رقم`); continue; }
         // Compared with the stock at the moment it was typed, so cups sold while counting are still taken off.
-        const was = moves.reduce((a, m) => a + (m.sku === sku && m.at <= c.at ? m.qty : 0), 0);
+        const was = stockOf(moves.filter(m => m.sku === sku && m.at <= c.at));
         ops.push({ store: 'stock_moves', value: { id: uuid(), at: c.at, sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, shiftId: done?.id ?? null, userId: S.user.id, userName: who() } });
-        counted++;
+        counted++; doneCounts.push([sku, c]);
       }
-      if (bad.length) { stop(`ما انحفظ شي لسا. صلّح هدول:<br>${bad.map(esc).join('<br>')}`); return; }
+      held_ = bad;
+      if (!ops.length && (bad.length || clashes.length)) { btn.disabled = false; btn.textContent = 'حفظ'; showHeld(bad, false); return; }
       if (!ops.length) { btn.disabled = false; btn.textContent = 'حفظ'; toast('ما في إشي جديد للحفظ', true); return; }
       if (counted) ops.push(logEvent('stock_count', { items: ops.filter(o => o.store === 'stock_moves').map(o => ({ sku: o.value.sku, counted: o.value.counted, diff: o.value.qty })) }));
       await db.putMany(ops);
+      // Only what was really saved leaves the draft; whatever still needs an answer stays in it.
+      for (const [k, v] of doneEdits) if (edits.get(k) === v) edits.delete(k);
+      for (const [k, v] of doneCounts) if (counts.get(k) === v) counts.delete(k);
     } catch (e) { stop(esc(`ما انحفظ الجرد. اللي كتبته ما راح: اكبس حفظ كمان مرة (${errText(e)})`)); return; }
-    counts.clear(); edits.clear(); stash(); body.querySelector('#sdraft')?.remove();
+    stash(); if (!counts.size && !edits.size) body.querySelector('#sdraft')?.remove();
     btn.disabled = false; btn.textContent = 'حفظ';
     toast(`انحفظ: ${counted} عدّ${changed ? `، ${changed} صنف تعدّلت معلوماته` : ''}`);
-    await reload(); lv = await stockLevels(); draw();
+    await reload(); lv = await stockLevels(); draw(); showHeld(held_, true);
     if (S.screen === 'pos') renderGrid();
   };
   stockLevels().then(x => { lv = x; draw(); });
@@ -2446,7 +2521,7 @@ function countSections(list = S.products.filter(canCount)) {
 const EVENT_NAME = {
   pack_open: '🚬 فتح باكيت للفرط', pack_unopen: 'إلغاء فتح باكيت', shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', expense_void: 'إلغاء مصروف', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
-  product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل',
+  product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل', item_join: '🔗 دمج صنفين',
   legacy_import: '📥 أرقام الأيام الأولى', shop_settings: '⚙️ إعدادات المحل', category_edit: '🗂️ تعديل قسم', category_move: '🗂️ نقل أصناف', user_add: 'حساب جديد', user_pin_change: 'تغيير رقم سري',
   user_rename: 'تغيير اسم', user_role: 'تغيير صلاحية', user_toggle: 'إيقاف/تفعيل حساب', customer_add: 'زبون دين جديد', customer_toggle: 'إيقاف/تفعيل زبون', owner_created: 'إنشاء المالك',
 };
@@ -2457,6 +2532,7 @@ function eventText(e) {
   switch (e.type) {
     case 'product_edit': case 'product_add': return `${nm(d.sku)}${d.from === 'stock_count' ? ' (من الجرد)' : ''}: ${[ch(d.before, d.after, 'barcode') && 'باركود ' + ch(d.before, d.after, 'barcode'), ch(d.before, d.after, 'price_fils', money) && 'سعر ' + ch(d.before, d.after, 'price_fils', money), ch(d.before, d.after, 'cost_fils', money) && 'تكلفة ' + ch(d.before, d.after, 'cost_fils', money)].filter(Boolean).join('، ') || (d.after ? `سعر ${money(d.after.price_fils)}${d.after.barcode ? '، باركود ' + esc(d.after.barcode) : ''}` : '')}`;
     case 'barcode_link': return `${nm(d.sku)}: ${esc(d.barcode)}${d.extra ? ' (باركود ثاني)' : ''}${d.previous ? ` (كان ${esc(d.previous)})` : ''}`;
+    case 'item_join': return `${esc(d.name)} ← ${esc(d.intoName)} (العدد ${qtyFmt(d.counted)})`;
     case 'stock_count': return (d.items || []).map(i => `${nm(i.sku)} = ${qtyFmt(i.counted)}`).join('، ');
     case 'purchase': return `${d.supplier ? esc(d.supplier) + ' ' : ''}${fmt(d.totalFils)} ${PAID_NAME[d.paidFrom] ?? ''}`;
     case 'expense': return `${fmt(d.amountFils)} ${EXPENSE_KINDS.find(k => k[0] === d.kind)?.[1] ?? ''}`;
@@ -2642,26 +2718,36 @@ function adminShop(body) {
 // Every barcode, price and cost ever entered is kept in the change log (events), which syncing never overwrites.
 // This puts back, for each item, the last value written there.
 async function restoreFromLog() {
+  await reload(); // compare with the newest copy, not what this screen loaded earlier
   const ev = (await db.all('events')).filter(e => ['product_edit', 'product_add', 'barcode_link'].includes(e.type)).sort((a, b) => a.at.localeCompare(b.at));
   const want = new Map();
   for (const e of ev) {
     const d = e.data || {}; if (!d.sku) continue;
     const w = want.get(d.sku) || {};
-    if (e.type === 'barcode_link') { if (d.extra) continue; w.barcode = d.barcode ?? null; }
-    else if (d.after) for (const k of ['barcode', 'price_fils', 'cost_fils']) if (k in d.after) w[k] = d.after[k] ?? null;
+    w.more = w.more || new Set();
+    if (e.type === 'barcode_link') { if (d.extra) { w.more.add(d.barcode); want.set(d.sku, w); continue; } w.barcode = d.barcode ?? null; }
+    else if (d.after) {
+      for (const k of ['barcode', 'price_fils', 'cost_fils']) if (k in d.after && (d.after[k] ?? null) !== (d.before?.[k] ?? null)) w[k] = d.after[k] ?? null; // only what that edit changed
+      for (const c of d.after.more || []) w.more.add(c);
+      for (const c of d.before?.more || []) if (!(d.after.more || []).includes(c)) w.more.delete(c);
+    }
     w.by = e.userName; want.set(d.sku, w);
   }
   const changes = [];
   for (const [sku, w] of want) {
     const p = S.products.find(x => x.sku === sku); if (!p) continue;
     const diff = {};
-    for (const k of ['barcode', 'price_fils', 'cost_fils']) if (k in w && (w[k] ?? null) !== (p[k] ?? null)) diff[k] = w[k];
+    const free = c => { const o = byCode(c); return !o || o.sku === sku; }; // now on another item: leave it there
+    for (const k of ['price_fils', 'cost_fils']) if (w[k] != null && w[k] !== p[k]) diff[k] = w[k];
+    if (w.barcode && !hasCode(p, w.barcode) && free(w.barcode)) { if (p.barcode) w.more.add(w.barcode); else diff.barcode = w.barcode; }
+    const extra = [...w.more].filter(c => c && !hasCode({ ...p, ...diff }, c) && free(c)); if (extra.length) diff.more_barcodes = [...(p.more_barcodes || []), ...extra];
     if (Object.keys(diff).length) changes.push({ p, diff, by: w.by });
   }
   if (!changes.length) { toast('كل الباركودات والأسعار مطابقة لآخر شي انكتب بالسجل ✓'); return; }
   const money = v => (v != null ? fmt(v) : '—');
   const list = changes.map(c => `<b>${esc(c.p.name)}</b>: ${[
     'barcode' in c.diff ? `باركود ${esc(c.p.barcode || '—')} ← ${esc(c.diff.barcode || '—')}` : '',
+    c.diff.more_barcodes ? `باركود ثاني ${esc(c.diff.more_barcodes.join('، '))}` : '',
     'price_fils' in c.diff ? `سعر ${money(c.p.price_fils)} ← ${money(c.diff.price_fils)}` : '',
     'cost_fils' in c.diff ? `تكلفة ${money(c.p.cost_fils)} ← ${money(c.diff.cost_fils)}` : ''].filter(Boolean).join('، ')} <span class="muted">(${esc(c.by || '')})</span>`).join('<br>');
   if (!(await confirmModal('رجّع من السجل', `${changes.length} صنف رح يرجع لآخر قيمة انكتبت بالسجل:<br><br>${list}`, 'رجّعهم'))) return;
@@ -2749,6 +2835,8 @@ function editProduct(p, after) {
       else if (form.cost.value.trim()) { cost = parseCost(form.cost.value); if (cost === null) return say('التكلفة مش صحيحة'); } else cost = null;
       const barcode = cleanCode(form.barcode.value) || null;
       for (const c of [barcode, ...more].filter(Boolean)) { const clash = byCode(c, S.products.filter(x => x.sku !== p?.sku)); if (clash) return say(`الباركود ${c} مربوط بـ ${clash.name}.`, isNew ? clash : null); }
+      const gone = p ? codesOf(p).filter(c => !hasCode({ barcode, more_barcodes: more }, c)) : [];
+      if (gone.length && !(await confirmModal('شيل باركود', `الباركود <b class="num">${gone.map(esc).join('، ')}</b> رح ينشال من ${esc(p.name)}. متأكد؟`, 'شيله', true))) return;
       btn.disabled = true;
       try {
         const category = form.category.value, sku = p?.sku ?? nextSku();
@@ -2757,7 +2845,7 @@ function editProduct(p, after) {
         const now = p ? (await db.get('products', p.sku)) || p : { units_per_pack: null, parent_sku: null, sku }, updated = { ...now };
         for (const k in typed) if (!p || JSON.stringify(typed[k] ?? null) !== JSON.stringify(p[k] ?? null)) updated[k] = typed[k];
         updated.updatedAt = nowISO();
-        await db.putMany([{ store: 'products', value: updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, barcode: now.barcode, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, barcode: updated.barcode, status: updated.status } })]);
+        await db.putMany([{ store: 'products', value: updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, barcode: now.barcode, more: now.more_barcodes, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, barcode: updated.barcode, more: updated.more_barcodes, status: updated.status } })]);
       } catch (e) { btn.disabled = false; return say(`ما انحفظ. اكبس حفظ كمان مرة (${errText(e)})`); }
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();

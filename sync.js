@@ -158,7 +158,8 @@ async function fs(path, body) {
   if (!res.ok) {
     const msg = Array.isArray(json) ? json[0]?.error?.message : json?.error?.message;
     const err = new Error(res.status === 403 ? 'السحابة رفضت: تأكد من الحساب' : (msg || `HTTP ${res.status}`));
-    err.busy = res.status === 409 || res.status >= 500; // two phones sending at once: try again soon
+    err.moved = ['FAILED_PRECONDITION', 'ALREADY_EXISTS', 'NOT_FOUND'].includes((Array.isArray(json) ? json[0] : json)?.error?.status);
+    err.busy = err.moved || res.status === 409 || res.status >= 500; // two phones sending at once: try again soon
     throw err;
   }
   return json;
@@ -176,29 +177,50 @@ async function rest(method, path) {
 async function push() {
   const queue = await db.outbox();
   state.pending = queue.length;
+  let got = 0;
   for (let i = 0; i < queue.length; i += BATCH) {
     const chunk = queue.slice(i, i + BATCH);
-    const writes = [];
-    for (const e of chunk) {
-      const value = await db.get(e.store, e.key);
-      if (!value) continue;
-      writes.push({
-        update: { name: `${shopPath()}/${e.store}/${docId(e.key)}`, fields: { j: { stringValue: JSON.stringify(value) } } },
-        updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }],
-      });
-    }
-    if (writes.length) {
-      // Touch one small "clock" document in the same commit, so other devices can tell
-      // "something changed" with a single read every few seconds instead of asking every store.
-      writes.push({ update: { name: `${shopPath()}/sync/clock`, fields: {} }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] });
-      const res = await fs(':commit', { writes });
-      const mine = res.writeResults?.[writes.length - 1]?.updateTime;
-      if (mine) { session.clock = mine; save(); }
-    }
+    for (let tries = 0; ; tries++) { try { got += await pushChunk(chunk); break; } catch (e) { if (!e.moved || tries >= 3) throw e; } }
     await db.outboxDone(chunk);
     state.pending = Math.max(0, queue.length - i - chunk.length);
     emit();
   }
+  return got;
+}
+// Items: first read the cloud's copy and join it with ours, then write only if nobody changed it in between.
+// So a phone that was offline can never put an old item (without its new barcode) over a newer one.
+async function pushChunk(chunk) {
+  const name = e => `${shopPath()}/${e.store}/${docId(e.key)}`, cloud = new Map(), items = chunk.filter(e => e.store === 'products');
+  let got = 0;
+  if (items.length) {
+    const rows = await fs(':batchGet', { documents: items.map(name) }), theirs = [];
+    for (const { found } of rows) if (found) {
+      let value = null; try { value = JSON.parse(found.fields.j.stringValue); } catch { /* broken record: ours replaces it */ }
+      if (value) { theirs.push({ store: 'products', value }); cloud.set(value.sku, { value, time: found.updateTime }); }
+    }
+    got = await db.applyRemote(theirs);
+  }
+  const writes = [];
+  for (const e of chunk) {
+    const value = await db.get(e.store, e.key);
+    if (!value) continue;
+    const there = e.store === 'products' ? cloud.get(e.key) : null;
+    if (there && db.sameRecord(there.value, value)) continue; // the cloud has it already
+    writes.push({
+      update: { name: name(e), fields: { j: { stringValue: JSON.stringify(value) } } },
+      updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }],
+      ...(there ? { currentDocument: { updateTime: there.time } } : {}),
+    });
+  }
+  if (writes.length) {
+    // Touch one small "clock" document in the same commit, so other devices can tell
+    // "something changed" with a single read every few seconds instead of asking every store.
+    writes.push({ update: { name: `${shopPath()}/sync/clock`, fields: {} }, updateTransforms: [{ fieldPath: 't', setToServerValue: 'REQUEST_TIME' }] });
+    const res = await fs(':commit', { writes });
+    const mine = res.writeResults?.[writes.length - 1]?.updateTime;
+    if (mine) { session.clock = mine; save(); }
+  }
+  return got;
 }
 
 // Download what changed on other devices since the last pull of each store.
@@ -257,9 +279,9 @@ export function syncNow() {
   running = (async () => {
     state.busy = true; state.error = null; emit();
     try {
-      await push();
+      const joined = await push();
       await heartbeat((await db.outbox()).length).catch(() => {});
-      const got = await pull();
+      const got = joined + await pull();
       session.lastSync = state.lastSync = new Date().toISOString();
       save();
       return got;

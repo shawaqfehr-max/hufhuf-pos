@@ -106,6 +106,48 @@ function txDone(tx) {
   });
 }
 
+/* ---- items: every field remembers when it was changed ----
+   Two phones can change the same item at once (one adds a barcode, the other a price). Copies are joined field by
+   field, so nobody's entry is lost. fs = { field: time of its last change }; bx = { code taken off on purpose: when }. */
+const canon = v => Array.isArray(v) ? `[${v.map(canon).join()}]` : v && typeof v === 'object' ? `{${Object.keys(v).filter(k => v[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + canon(v[k])).join()}}` : JSON.stringify(v ?? null);
+const same = (a, b) => canon(a) === canon(b);
+const OWN = ['sku', 'updatedAt', 'fs', 'bx'];
+const codes = p => [p.barcode, ...(p.more_barcodes || [])].filter(Boolean);
+const after = (iso, prev) => (!prev || iso > prev ? iso : new Date(Date.parse(prev) + 1).toISOString()); // a phone whose clock is behind still counts as later
+export function stampProduct(cur, value) {
+  if (!cur || isSeedCopy(value)) return value;
+  const at = after(value.updatedAt || new Date().toISOString(), cur.updatedAt), fs = { ...cur.fs }, bx = { ...cur.bx };
+  for (const k of new Set([...Object.keys(cur), ...Object.keys(value)])) if (!OWN.includes(k) && !same(cur[k], value[k])) fs[k] = at;
+  for (const c of codes(cur)) if (!codes(value).includes(c)) bx[c] = at;
+  for (const c of codes(value)) delete bx[c];
+  const out = { ...value, updatedAt: at, fs };
+  if (Object.keys(bx).length) out.bx = bx; else delete out.bx;
+  return out;
+}
+export function mergeProducts(a, b) {
+  if (isSeedCopy(a)) return b;
+  if (isSeedCopy(b)) return a;
+  const newer = (a.updatedAt || '') === (b.updatedAt || '') ? canon(a) > canon(b) : (a.updatedAt || '') > (b.updatedAt || '');
+  const n = newer ? a : b, o = newer ? b : a, at = (p, k) => p.fs?.[k] || '', out = {};
+  const latest = f => { const m = { ...o[f] }; for (const [k, v] of Object.entries(n[f] || {})) if (!(m[k] > v)) m[k] = v; return m; };
+  for (const k of new Set([...Object.keys(n), ...Object.keys(o)])) {
+    if (OWN.includes(k) || k === 'more_barcodes') continue;
+    let from = at(o, k) > at(n, k) ? o : n;
+    if (at(o, k) === at(n, k) && n[k] == null && o[k] != null && ['barcode', 'price_fils', 'cost_fils'].includes(k)) from = o; // an empty value never wins by itself
+    if (from[k] !== undefined) out[k] = from[k];
+  }
+  // Barcodes of both copies stay, except one that was taken off on purpose later than it was put on.
+  const more = [], keep = (p, other) => { for (const [i, c] of [p.barcode, ...(p.more_barcodes || [])].entries()) if (c && c !== out.barcode && !more.includes(c) && !((other.bx?.[c] || '') > at(p, i ? 'more_barcodes' : 'barcode'))) more.push(c); };
+  keep(n, o); keep(o, n);
+  if (more.length) out.more_barcodes = more;
+  out.sku = n.sku; out.updatedAt = n.updatedAt;
+  const fs = latest('fs'), bx = latest('bx');
+  if (Object.keys(fs).length) out.fs = fs;
+  if (Object.keys(bx).length) out.bx = bx;
+  return out;
+}
+export { same as sameRecord };
+
 // Write several records across stores in one transaction: all or nothing.
 // local: true keeps the write on this device (used for the built-in price list).
 export async function putMany(items, { local = false } = {}) {
@@ -115,7 +157,8 @@ export async function putMany(items, { local = false } = {}) {
     const tx = db.transaction(names, 'readwrite');
     queued = 0;
     for (const { store, value } of items) {
-      tx.objectStore(store).put(value);
+      const os = tx.objectStore(store);
+      if (store === 'products') os.get(value.sku).onsuccess = e => os.put(stampProduct(e.target.result, value)); else os.put(value);
       if (!local && syncs(store, value)) { tx.objectStore(OUTBOX).put(waiting(store, keyOf(store, value))); queued++; }
     }
     return txDone(tx);
@@ -156,6 +199,7 @@ const stamp = v => v?.updatedAt || v?.voidedAt || v?.closedAt || v?.at || v?.ope
 
 // Records that came from the cloud. The newer copy wins: a record with a change still waiting to go up,
 // or a local copy changed later than the cloud's, is kept (and sent up again so the cloud gets it too).
+// Items are joined field by field instead (see mergeProducts).
 export async function applyRemote(rows) {
   if (!rows.length) return 0;
   const names = [...new Set([...rows.map(r => r.store), OUTBOX])];
@@ -168,10 +212,16 @@ export async function applyRemote(rows) {
       const k = keyOf(store, value);
       const req = ob.get(`${store}/${k}`);
       req.onsuccess = () => {
-        if (req.result) return;
+        if (req.result && store !== 'products') return;
         const cur = tx.objectStore(store).get(k);
         cur.onsuccess = () => {
           const mine = cur.result;
+          if (mine && store === 'products') {
+            const both = mergeProducts(mine, value);
+            if (!same(both, mine)) { tx.objectStore(store).put(both); applied++; }
+            if (!req.result && !same(both, value)) { ob.put(waiting(store, k)); requeued++; }
+            return;
+          }
           if (mine && JSON.stringify(mine) === JSON.stringify(value)) return; // already here
           if (mine && !isSeedCopy(mine) && stamp(mine) > stamp(value)) { ob.put(waiting(store, k)); requeued++; return; }
           tx.objectStore(store).put(value); applied++;
