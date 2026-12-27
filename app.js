@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 33; // same number as VERSION in sw.js
+const APP_V = 34; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -599,8 +599,8 @@ function renderCart() {
 
 function addToCart(p, unitFils = p.price_fils, gift = false) {
   const same = S.cart.find(l => l.sku === p.sku && l.unitFils === unitFils && !l.note && !l.overriddenBy && l.gift === gift);
-  if (same) same.qty++;
-  else S.cart.push({ key: uuid(), sku: p.sku, name: p.name, category: p.category, department: p.department, listFils: p.price_fils ?? unitFils, unitFils, qty: 1, note: null, gift, overriddenBy: null });
+  if (same) { same.qty++; S.cart = [same, ...S.cart.filter(l => l !== same)]; } // the last item rung is always on top
+  else S.cart.unshift({ key: uuid(), sku: p.sku, name: p.name, category: p.category, department: p.department, listFils: p.price_fils ?? unitFils, unitFils, qty: 1, note: null, gift, overriddenBy: null });
   renderCart();
 }
 
@@ -610,7 +610,7 @@ async function addByWeight(p) {
   const t = String(v).trim(); const kg = GRAMS_RE.test(t) ? parseQty(t) : (parseQty(t) > 20 ? parseQty(t) / 1000 : parseQty(t)); // a bare 250 means grams
   if (!kg) { toast('اكتب الوزن، مثلاً 250غ', true); return; }
   const unit = Math.round(kg * p.price_fils), label = kg < 1 ? `${Math.round(kg * 1000)} غ` : `${qtyFmt(+kg.toFixed(3))} كيلو`;
-  S.cart.push({ key: uuid(), sku: p.sku, name: `${p.name} (${label})`, category: p.category, department: p.department, listFils: unit, unitFils: unit, qty: 1, note: null, gift: false, overriddenBy: null, weightKg: +kg.toFixed(3) });
+  S.cart.unshift({ key: uuid(), sku: p.sku, name: `${p.name} (${label})`, category: p.category, department: p.department, listFils: unit, unitFils: unit, qty: 1, note: null, gift: false, overriddenBy: null, weightKg: +kg.toFixed(3) });
   renderCart();
 }
 
@@ -650,12 +650,12 @@ function pairUp(p) { // 3 cigarettes = one pair and one single; a price changed 
   rest.splice(at < 0 ? rest.length : at, 0, ...(two ? [line(two, 2, p.pair_fils)] : []), ...(one ? [line(one, 1, p.price_fils)] : []));
   S.cart = rest;
 }
-async function addLoose(p, n = 1) {
+async function addLoose(p, n = 1, top = true) {
   if (looseInCart(p.sku) + n > (S.loose.get(p.sku) || 0)) {
     const how = await chooseModal(`${p.name}: الباقي ${qtyFmt(S.loose.get(p.sku) || 0)}`, [['open', '🚬 افتح باكيت جديد وكمّل'], ['sell', 'بيع بدون فتح باكيت']]);
     if (!how || (how === 'open' && !(await openPack(S.products.find(x => x.sku === p.open_from))))) return;
   }
-  S.cart.push({ key: uuid(), sku: p.sku, qty: n, units: 1, gift: false, overriddenBy: null });
+  S.cart[top ? 'unshift' : 'push']({ key: uuid(), sku: p.sku, qty: n, units: 1, gift: false, overriddenBy: null });
   pairUp(p); renderCart();
 }
 let opening = false; // two quick taps must not open two packs
@@ -711,7 +711,7 @@ const actions = {
   openPack: () => openPackModal(),
   cat: el => { S.cat = el.dataset.cat; S.q = ''; $('#q').value = ''; document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-pressed', b.dataset.cat === S.cat)); renderGrid(); },
   add: el => addProduct(S.products.find(p => p.sku === el.dataset.sku)),
-  inc: el => { const l = S.cart.find(x => x.key === el.dataset.key), p = l.units && !l.overriddenBy && S.products.find(x => x.sku === l.sku); if (p) { addLoose(p, l.units); return; } l.qty++; renderCart(); },
+  inc: el => { const l = S.cart.find(x => x.key === el.dataset.key), p = l.units && !l.overriddenBy && S.products.find(x => x.sku === l.sku); if (p) { addLoose(p, l.units, false); return; } l.qty++; renderCart(); },
   dec: el => { const l = S.cart.find(x => x.key === el.dataset.key); l.qty--; if (l.qty <= 0) S.cart = S.cart.filter(x => x !== l); renderCart(); },
   note: el => { const l = S.cart.find(x => x.key === el.dataset.key); l.note = l.note === el.dataset.note ? null : el.dataset.note; renderCart(); },
   price: async el => {
@@ -1724,7 +1724,7 @@ function purchaseLine(p, barcode = null, was = null) {
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><div class="row"><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off"><button type="button" data-cam style="flex:none">📷</button></div>`
         : `<p class="muted">${!boss() ? '' : p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? `${boss() ? ' · ' : ''}سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
-        <div class="row"><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
+        <div class="row" id="perrow" ${isKiloItem(p) ? 'hidden' : ''}><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${isKiloItem(p) ? '' : esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
         <div class="seg" id="kq" ${isKiloItem(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
         <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" value="${esc(was?.qty)}" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
           <div><label>دفعت كله (دينار)</label><input name="total" inputmode="decimal" class="num" value="${esc(was?.total)}" autocomplete="off"></div></div>
@@ -1748,10 +1748,11 @@ function purchaseLine(p, barcode = null, was = null) {
         m.querySelector('#sell').hidden = !forSale;
       });
       f.barcode?.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+      const byKilo = () => isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.elements.name.value) || SUGAR_RE.test(f.elements.name.value)) && !CUP_RE.test(f.elements.name.value));
       const showUnit = () => {
         const q = parseQty(f.qty.value), t = parseJOD(f.total.value);
-        const kilo = isKiloItem(p) || (isNew && !forSale && (COFFEE_RE.test(f.name.value) || SUGAR_RE.test(f.name.value)) && !CUP_RE.test(f.name.value));
-        const per = parseQty(f.per.value);
+        const kilo = byKilo();
+        m.querySelector('#perrow').hidden = kilo; const per = kilo ? null : parseQty(f.per.value);
         m.querySelector('#qlbl').textContent = per ? 'كم علبة' : kilo ? 'الوزن (كيلو)' : 'الكمية';
         m.querySelector('#kq').hidden = !kilo || !!per;
         f.qty.placeholder = kilo ? '0.25 = ربع، أو 250غ' : '';
@@ -1770,7 +1771,7 @@ function purchaseLine(p, barcode = null, was = null) {
         e.preventDefault();
         const warn = m.querySelector('p.warn'); const say = (t, x) => { warn.hidden = false; warn.innerHTML = esc(t) + (x ? `<br>${useBtn(x, `استعمل ${x.name}`)}` : ''); };
         if (!isKiloItem(p) && [f.qty.value, f.per.value].some(v => /^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(v))) return say('اكتب العدد بدون فاصلة، مثلاً 1000');
-        const per = parseQty(f.per.value); if (f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
+        const per = byKilo() ? null : parseQty(f.per.value); if (!byKilo() && f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
         const boxes = parseQty(f.qty.value); if (!boxes) return say(per ? 'اكتب كم علبة' : 'اكتب الكمية، مثلاً 10');
         const qty = per ? boxes * per : boxes;
         const total = parseJOD(f.total.value); if (total === null) return say('اكتب المبلغ بالدينار، مثلاً 25.000');
@@ -1816,7 +1817,8 @@ const CUP_RE = /كاس|cup/i;
 const SUGAR_RE = /سكر|sugar/i;
 const supplies = () => S.products.filter(p => p.status === 'supply');
 const newest = list => list.sort((a, b) => (b.last_bought_at || '').localeCompare(a.last_bought_at || ''))[0] || null;
-const cupItem = () => newest(supplies().filter(p => CUP_RE.test(p.name)));
+const CUP_SKU = 'HF-CUP'; // the same on every phone, so two phones can never make two of it
+const cupItem = () => supplies().find(p => p.sku === CUP_SKU) || newest(supplies().filter(p => CUP_RE.test(p.name)));
 const sugarItem = () => newest(supplies().filter(p => SUGAR_RE.test(p.name) && !CUP_RE.test(p.name)));
 const isBean = p => p?.status === 'supply' && COFFEE_RE.test(p.name) && !CUP_RE.test(p.name) && !SUGAR_RE.test(p.name);
 const isKiloItem = p => isBean(p) || !!p?.by_weight || (p?.status === 'supply' && SUGAR_RE.test(p.name) && !CUP_RE.test(p.name));
@@ -1886,6 +1888,24 @@ async function stockLevels() {
   }
   return lv;
 }
+const unitOf = p => (isKiloItem(p) ? 'كيلو' : isLoose(p) ? 'سيجارة' : 'حبة');
+// Where each expected number comes from: the last count, then what came in and what went out after it.
+// off = what the counts of the last 24 hours corrected (null when it was the item's very first number).
+async function stockFlow() {
+  const by = new Map(), out = new Map(), day = new Date(Date.now() - 864e5).toISOString();
+  for (const m of await db.all('stock_moves')) { if (by.has(m.sku)) by.get(m.sku).push(m); else by.set(m.sku, [m]); }
+  for (const [sku, moves] of by) {
+    const last = lastCount(moves), x = { last, in: 0, out: 0, fresh: !!last && last.at > day, off: null }; let known = false;
+    for (const m of moves.sort((a, b) => a.at.localeCompare(b.at))) {
+      if (m.reason === 'count') { if (known && m.at > day) x.off = +((x.off ?? 0) + m.qty).toFixed(3); known = true; continue; }
+      if (m.kind === 'purchase' || (m.kind === 'opened' && m.qty > 0)) known = true;
+      if (last && m.at <= last.at) continue;
+      if (m.kind === 'purchase' || m.kind === 'opened' && m.qty > 0) x.in += m.qty; else x.out -= m.qty; // a cancelled sale gives back what went out
+    }
+    x.in = +x.in.toFixed(3); x.out = +x.out.toFixed(3); out.set(sku, x);
+  }
+  return out;
+}
 const LOW_STOCK = 3;
 // A cost can be typed per piece (0.200) or per box: "4.800/24" = a box of 24 for 4.800.
 function parseCost(v) {
@@ -1929,17 +1949,19 @@ async function joinItems(fromSku, toSku, typed = []) {
   await reload(); toast(`اندمجوا: ${b.name} = ${qtyFmt(n)}`); return true;
 }
 
-function adminStock(body, focus) {
-  let sect = '', filter = 'all', lv = new Map(), pendingCode = null;
+function adminStock(body, focus, match = false) {
+  let sect = '', filter = 'all', lv = new Map(), pendingCode = null, flow = new Map();
+  const load = async () => { lv = await stockLevels(); if (match) flow = await stockFlow(); };
   const COUNT = `hufhuf-count-${S.user.id}`, draft = kept(COUNT);
   const counts = new Map(draft?.counts || []);  // sku -> { text, at }: the count typed and when it was typed
   const edits = new Map(draft?.edits || []);    // sku -> { barcode?, more?, price?, cost? } typed text
   const stash = () => keep(COUNT, counts.size || edits.size ? { counts: [...counts], edits: [...edits] } : null);
   const open = new Set();    // rows with details shown
-  body.innerHTML = `<p class="muted">لكل صنف: المفروض حسب النظام، واكتب العدد الحقيقي. الفرق بيطلع لحاله. بالآخر اكبس حفظ. ▾ للباركود والسعر.</p>
+  body.innerHTML = `${match ? `<p class="muted">كل الموجودات: دخان، بضاعة، مشروبات، بن، وكاسات كرتون. المفروض = آخر عدّ + اللي دخل − اللي طلع. اكتب الموجود، والفرق بيطلع لحاله. كل مشروب ساخن بيخصم كاسة كرتون وحدة.</p>
+    <div id="mcup"></div><div id="msum"></div>` : ''}<p class="muted" ${match ? 'hidden' : ''}>لكل صنف: المفروض حسب النظام، واكتب العدد الحقيقي. الفرق بيطلع لحاله. بالآخر اكبس حفظ. ▾ للباركود والسعر.</p>
     <div class="row"><select id="ssec" aria-label="القسم"></select><button id="sx" style="flex:none">📤 إكسل</button></div>
     <div class="row"><input id="sq" type="search" placeholder="ابحث" value="${esc(focus)}" autocomplete="off"><button id="sscan" style="flex:none" aria-label="امسح باركود">📷</button></div>
-    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button></div>
+    <div class="seg" id="sf" style="margin-top:8px"><button data-f="all" aria-pressed="true">الكل</button><button data-f="new">ما انعدّ لسا</button><button data-f="info">ناقصه باركود أو سعر</button><button data-f="low">خلص أو قرب</button>${match ? '<button data-f="todo">ضل نعدّه</button><button data-f="diff">فروقات بس</button>' : ''}</div>
     ${counts.size || edits.size ? '<p class="alert" id="sdraft">رجّعنا الجرد اللي ما انحفظ. كمّل واكبس حفظ، أو <button class="btn-ghost" id="sclear">امسحه</button></p>' : ''}
     <p class="alert" id="spend" hidden></p>
     <div id="slist" class="list"></div>
@@ -1952,7 +1974,25 @@ function adminStock(body, focus) {
   const gap = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? '' : diffQty(+(n - r.qty).toFixed(3)); };
   const diffQty = d => (d === 0 ? '✓' : `<span class="${tone(d)}">${d > 0 ? '+' : ''}${qtyFmt(d)}</span>`);
   const hasPrice = p => p.status === 'supply' || String(val(p.sku, 'price', p.price_fils != null ? '1' : '')).trim() !== '';
+  const gapNum = sku => { const n = parseCount(counts.get(sku)?.text), r = lv.get(sku); return n == null || !r?.known ? null : +(n - r.qty).toFixed(3); };
+  const offBy = sku => gapNum(sku) ?? flow.get(sku)?.off ?? null; // typed now, else what the last day's count found
+  const doneNow = sku => parseCount(counts.get(sku)?.text) != null || !!flow.get(sku)?.fresh;
+  const flowLine = p => {
+    const x = flow.get(p.sku); if (!x) return '';
+    const u = unitOf(p), parts = [x.last ? `آخر عدّ <span class="num">${qtyFmt(x.last.counted)}</span> (${dtm(x.last.at)})` : 'ما انعدّ لسا', x.in && `دخل <span class="num">${qtyFmt(x.in)}</span>`, x.out && `طلع <span class="num">${qtyFmt(x.out)}</span>`];
+    const res = !x.fresh ? '' : x.off == null ? ' · أول عدّ' : x.off === 0 ? ' · ✓ مطابق' : ` · <b class="${tone(x.off)}">${x.off > 0 ? 'زيادة' : 'نقص'} ${qtyFmt(Math.abs(x.off))} ${u}</b>`;
+    return `<div class="muted" style="font-size:.78rem;padding:0 4px">${parts.filter(Boolean).join(' · ')}${res}</div>`;
+  };
+  const summary = () => {
+    if (!match) return;
+    const all = S.products.filter(countable), done = all.filter(p => doneNow(p.sku)), off = done.map(p => [p, offBy(p.sku)]).filter(([, d]) => d);
+    const val = s => off.filter(([, d]) => Math.sign(d) === s).reduce((a, [p, d]) => a + Math.abs(d) * (p.cost_fils ?? p.price_fils ?? 0), 0);
+    const n = s => off.filter(([, d]) => Math.sign(d) === s).length;
+    body.querySelector('#msum').innerHTML = `<div class="item"><b>انعدّ ${done.length} من ${all.length}</b> <span class="muted">(آخر 24 ساعة)</span><br>مطابق ${done.filter(p => offBy(p.sku) === 0).length} · <span class="down">نقص ${n(-1)}${boss() && n(-1) ? ` (${fmt(Math.round(val(-1)))})` : ''}</span> · <span class="up">زيادة ${n(1)}${boss() && n(1) ? ` (${fmt(Math.round(val(1)))})` : ''}</span>${done.length - done.filter(p => offBy(p.sku) != null).length ? ` · أول عدّ ${done.length - done.filter(p => offBy(p.sku) != null).length}` : ''}</div>`;
+    body.querySelector('#mcup').innerHTML = cupItem() ? '' : '<p class="alert">كاسات الكرتون مش مضافة بالمخزون، عشان هيك ما بتنخصم. <button type="button" class="btn-primary" id="mkcup">ضيف كاسات الكرتون</button></p>';
+  };
   const draw = () => {
+    summary();
     const q = body.querySelector('#sq').value.trim().toLowerCase();
     let list = S.products.filter(countable);
     if (q) list = findItems(list, q, p => p.name, p => hasCode(p, q));
@@ -1960,6 +2000,8 @@ function adminStock(body, focus) {
     if (filter === 'new') list = list.filter(p => !lv.get(p.sku)?.counted);
     if (filter === 'info') list = list.filter(p => !hasBarcode(p) || !hasPrice(p));
     if (filter === 'low') list = list.filter(p => lv.get(p.sku)?.known && lv.get(p.sku).qty <= LOW_STOCK);
+    if (filter === 'todo') list = list.filter(p => !doneNow(p.sku));
+    if (filter === 'diff') list = list.filter(p => offBy(p.sku));
     const pend = body.querySelector('#spend');
     pend.hidden = !pendingCode;
     if (pendingCode) pend.innerHTML = `باركود <b class="num">${esc(pendingCode)}</b> مش مربوط. اكبس "اربطه هون" عند الصنف تبعه. <button class="btn-ghost" id="spx">إلغاء</button>`;
@@ -1971,10 +2013,10 @@ function adminStock(body, focus) {
         <div class="row" style="align-items:center">
           <button type="button" class="btn-ghost" data-open="${p.sku}" style="flex:1;text-align:start;padding:4px">
             <b>${esc(p.name)}</b> ${isOpen ? '▴' : '▾'}${tags.map(t => ` <span class="badge">${t}</span>`).join('')}
-            <div class="muted" style="font-size:.8rem">المفروض: ${now}${codesOf(p).length ? ` · <span class="num">${esc(codesOf(p)[0])}</span>` : ''}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
+            <div class="muted" style="font-size:.8rem">المفروض: ${now}${match && r?.known ? ` ${unitOf(p)}` : ''}${codesOf(p).length ? ` · <span class="num">${esc(codesOf(p)[0])}</span>` : ''}${p.price_fils != null && p.status !== 'supply' ? ` · بيع ${fmt(p.price_fils)}` : ''}</div></button>
           ${pendingCode ? `<button type="button" class="${hasBarcode(p) ? '' : 'btn-primary'}" data-link="${p.sku}" style="flex:none">${hasBarcode(p) ? 'باركود ثاني' : 'اربطه هون'}</button>` : ''}
           <input data-count="${p.sku}" inputmode="decimal" class="num" placeholder="العدد" value="${esc(counts.get(p.sku)?.text)}" style="max-width:80px" autocomplete="off"><span class="num" data-gap="${p.sku}" style="flex:none;min-width:34px;text-align:center">${gap(p.sku)}</span>
-        </div>
+        </div>${match ? flowLine(p) : ''}
         ${isOpen ? `<div class="sdet">
           <label>الباركود</label><div class="row">${p.barcode ? `<b class="num" style="flex:1;align-self:center">🔒 ${esc(p.barcode)}</b>` : `<input data-f="barcode" data-sku="${p.sku}" data-scan-target class="num" value="${esc(val(p.sku, 'barcode', ''))}" autocomplete="off">`}<button type="button" data-cam="${p.sku}" style="flex:none">📷</button></div>
           ${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].length ? `<p class="muted" style="font-size:.8rem">باركود ثاني: <span class="num">${[...(p.more_barcodes || []), ...(edits.get(p.sku)?.more || [])].map(esc).join('، ')}</span></p>` : ''}
@@ -1988,7 +2030,7 @@ function adminStock(body, focus) {
   const setEdit = (sku, field, v) => { edits.set(sku, { ...(edits.get(sku) || {}), [field]: v }); stash(); };
   const list = body.querySelector('#slist');
   list.addEventListener('input', e => {
-    const c = e.target.closest('[data-count]'); if (c) { if (c.value.trim()) counts.set(c.dataset.count, { text: c.value, at: nowISO() }); else counts.delete(c.dataset.count); stash(); body.querySelector(`[data-gap="${c.dataset.count}"]`).innerHTML = gap(c.dataset.count); }
+    const c = e.target.closest('[data-count]'); if (c) { if (c.value.trim()) counts.set(c.dataset.count, { text: c.value, at: nowISO() }); else counts.delete(c.dataset.count); stash(); body.querySelector(`[data-gap="${c.dataset.count}"]`).innerHTML = gap(c.dataset.count); summary(); }
     const f = e.target.closest('[data-f][data-sku]'); if (f) setEdit(f.dataset.sku, f.dataset.f, f.value);
   });
   list.addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.dataset?.f === 'barcode') e.preventDefault(); });
@@ -2014,13 +2056,19 @@ function adminStock(body, focus) {
   const scan = code => {
     const typed = [...edits].find(([, e]) => [e.barcode, ...(e.more || [])].some(c => c && codeKey(c) === codeKey(code)))?.[0];
     const p = typed ? S.products.find(x => x.sku === typed) : byCode(code);
-    if (p && !countable(p)) { toast(`${p.name}: ${p.price_presets ? 'سعره متغيّر وما بينعدّ هون' : 'موقوف. رجّعه من "الأصناف والأسعار"'}`, true); return; }
+    if (p && !countable(p)) { toast(`${p.name}: ${isHotDrink(p) ? 'بينعدّ من مادته (البن أو العلبة) مش لحاله' : p.price_presets ? 'سعره متغيّر وما بينعدّ هون' : 'موقوف. رجّعه من "الأصناف والأسعار"'}`, true); return; }
     if (p) { pendingCode = null; showAll(p.name); open.add(p.sku); draw(); body.querySelector(`[data-count="${p.sku}"]`)?.focus(); return; }
     pendingCode = code; showAll(''); draw(); toast('ابحث عن الصنف واكبس "اربطه هون"');
   };
   const box = body.closest('.modal-back'); if (box) box._onScan = scan;
   body.querySelector('#ssec').onchange = e => { sect = e.target.value; body.querySelector('#sq').value = ''; draw(); };
   body.querySelector('#sx').onclick = () => exportCount(counts);
+  body.querySelector('#mcup')?.addEventListener('click', async e => {
+    if (e.target.id !== 'mkcup') return; e.target.disabled = true;
+    await reload();
+    if (!cupItem()) await db.putMany([{ store: 'products', value: { sku: CUP_SKU, name: 'كاسات كرتون', category: 'other', department: 'goods', price_fils: null, barcode: null, status: 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() } }, logEvent('product_add', { sku: CUP_SKU, before: null, after: { name: 'كاسات كرتون' } })]);
+    await reload(); await load(); showAll('كاسات كرتون'); draw(); toast('انضافت. عدّ الكاسات الموجودة واكتب العدد');
+  });
   body.querySelector('#sscan').onclick = () => openScanner(scan);
   body.querySelector('#sclear')?.addEventListener('click', async () => {
     if (!(await confirmModal('امسح الجرد', 'بدك تمسح الجرد اللي ما انحفظ؟', 'امسح', true))) return;
@@ -2049,7 +2097,7 @@ function adminStock(body, focus) {
     if (b.dataset.drop != null) { forget(c.sku, 'barcode', 'more'); clashes = clashes.filter(x => x !== c); showHeld([], false); draw(); toast('انشال الباركود من هالصنف. اكبس حفظ عشان ينحفظ عدده'); return; }
     if (await joinItems(c.sku, c.owner, [counts.get(c.sku)?.text, counts.get(c.owner)?.text])) {
       counts.delete(c.sku); counts.delete(c.owner); edits.delete(c.sku); stash();
-      clashes = clashes.filter(x => x !== c); lv = await stockLevels(); showHeld([], false); draw(); if (S.screen === 'pos') renderGrid();
+      clashes = clashes.filter(x => x !== c); await load(); showHeld([], false); draw(); if (S.screen === 'pos') renderGrid();
     }
   });
   body.querySelector('#ssave').onclick = async () => {
@@ -2110,10 +2158,10 @@ function adminStock(body, focus) {
     stash(); if (!counts.size && !edits.size) body.querySelector('#sdraft')?.remove();
     btn.disabled = false; btn.textContent = 'حفظ';
     toast(`انحفظ: ${counted} عدّ${changed ? `، ${changed} صنف تعدّلت معلوماته` : ''}`);
-    await reload(); lv = await stockLevels(); draw(); showHeld(held_, true);
+    await reload(); await load(); draw(); showHeld(held_, true);
     if (S.screen === 'pos') renderGrid();
   };
-  stockLevels().then(x => { lv = x; draw(); });
+  load().then(draw);
 }
 
 /* ---------- performance dashboard (owner only) ----------
@@ -2532,20 +2580,25 @@ async function positionCard(box) {
 
 /* ---------- count sheet as an Excel file: always today's items, sections and expected numbers ---------- */
 async function exportCount(counts) {
-  const lv = await stockLevels(), rows = [['ورقة جرد هُفهف', dtm(nowISO()), who()], [], ['الباركود', 'الصنف', 'العدد المفروض', 'العدد الحقيقي', 'الفرق']], bold = new Set([0, 2]);
+  const lv = await stockLevels(), fl = await stockFlow(), own = boss(); // cost and value are for the owner only
+  const rows = [['ورقة جرد ومطابقة هُفهف', dtm(nowISO()), who()], [], ['الباركود', 'الصنف', 'الوحدة', 'آخر عدّ', 'وقته', 'دخل بعده', 'طلع بعده', 'المفروض', 'الموجود', 'الفرق', 'فرق آخر 24 ساعة', ...(own ? ['كلفة الوحدة', 'القيمة بالكلفة'] : [])]], bold = new Set([0, 2]);
+  let sum = 0;
   for (const g of countSections()) {
     bold.add(rows.length); rows.push([g.name]);
     for (const p of g.items) {
-      const r = lv.get(p.sku), n = rows.length + 1, typed = parseCount(counts?.get(p.sku)?.text);
-      rows.push([codesOf(p).join(' / '), p.name, r?.known ? +r.qty.toFixed(3) : null, typed ?? null, { f: `IF(OR(C${n}="",D${n}=""),"",D${n}-C${n})`, v: r?.known && typed != null ? +(typed - r.qty).toFixed(3) : '' }]);
+      const r = lv.get(p.sku), x = fl.get(p.sku), n = rows.length + 1, typed = parseCount(counts?.get(p.sku)?.text), must = r?.known ? +r.qty.toFixed(3) : null, cost = p.cost_fils != null ? p.cost_fils / 1000 : null;
+      const have = typed ?? must, value = have != null && cost != null ? +(have * cost).toFixed(3) : ''; sum += value || 0;
+      rows.push([codesOf(p).join(' / '), p.name, unitOf(p), x?.last?.counted ?? null, x?.last ? dtm(x.last.at) : null, x?.in || null, x?.out || null, must, typed ?? null, { f: `IF(OR(H${n}="",I${n}=""),"",I${n}-H${n})`, v: must != null && typed != null ? +(typed - must).toFixed(3) : '' }, x?.off ?? null,
+        ...(own ? [cost, { f: `IF(OR(L${n}="",AND(H${n}="",I${n}="")),"",IF(I${n}="",H${n},I${n})*L${n})`, v: value }] : [])]);
     }
   }
+  if (own) { bold.add(rows.length); rows.push([null, 'المجموع (الأصناف اللي إلها كلفة)', null, null, null, null, null, null, null, null, null, null, { f: `SUM(M4:M${rows.length})`, v: +sum.toFixed(3) }]); }
   const name = `hufhuf-jard-${dayOf(nowISO())}.xlsx`, type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-  const blob = new Blob([writeSheet('الجرد', rows, { widths: [24, 34, 15, 15, 10], bold, head: 3 })], { type }), file = new File([blob], name, { type });
+  const blob = new Blob([writeSheet('الجرد', rows, { widths: [24, 34, 9, 10, 18, 10, 10, 11, 11, 10, 16, 12, 15], bold, head: 3 })], { type }), file = new File([blob], name, { type });
   if (IS_IOS && navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   download(name, blob, type); toast('نزل ملف الجرد');
 }
-const canCount = p => !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !isHotDrink(p);
+const canCount = p => !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !(isHotDrink(p) && (/قهوة|^كاسة/.test(p.name) || recipeOf(p).mat));
 function countSections(list = S.products.filter(canCount)) {
   const g = pickCats().map(c => ({ id: c.id, name: c.name, items: list.filter(p => p.status !== 'supply' && p.category === c.id) }));
   const known = new Set(g.map(x => x.id)); g.find(x => x.id === 'other').items.push(...list.filter(p => p.status !== 'supply' && !known.has(p.category)));
@@ -2607,7 +2660,7 @@ const OWNER_TABS = ['perf', 'alerts', 'log', 'users', 'shop', 'cloud', 'backup']
 function openAdmin(tab = boss() ? 'perf' : 'tasks', focus) {
   const back = openModal(`<h2>⚙️ الإعدادات ${closeBtn}</h2>
     <div class="seg" id="atabs">
-      ${[['perf', '📊 الأداء والربح'], ['tasks', '📋 المهام'], ['shifts', '🗓️ الشفتات'], ['stock', '📦 الجرد والمخزون'], ['alerts', '🔔 التنبيهات'], ['log', '📜 مين عمل شو'], ['products', 'الأصناف والأسعار'], ['cats', '🗂️ الأقسام'],
+      ${[['perf', '📊 الأداء والربح'], ['tasks', '📋 المهام'], ['shifts', '🗓️ الشفتات'], ['stock', '📦 الجرد والمخزون'], ['match', '✅ المطابقة'], ['alerts', '🔔 التنبيهات'], ['log', '📜 مين عمل شو'], ['products', 'الأصناف والأسعار'], ['cats', '🗂️ الأقسام'],
         ['customers', 'الدين'], ['users', 'الحسابات'], ['shop', 'المحل'], ['cloud', '☁️ الحفظ السحابي'], ['backup', 'نسخة احتياطية']].filter(([t]) => boss() || !OWNER_TABS.includes(t)).map(([t, n]) => `<button data-t="${t}">${n}</button>`).join('')}
     </div><div id="abody"></div>`, (m, back0) => {
     const show = async t => {
@@ -2626,6 +2679,7 @@ function openAdmin(tab = boss() ? 'perf' : 'tasks', focus) {
       if (t === 'shifts') adminShifts(body);
       if (t === 'alerts') adminAlerts(body);
       if (t === 'stock') adminStock(body, focus);
+      if (t === 'match') adminStock(body, focus, true);
       if (t === 'perf') adminPerf(body, focus); focus = undefined;
       if (t === 'log') adminLog(body);
     };
