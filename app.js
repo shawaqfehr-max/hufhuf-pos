@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 32; // same number as VERSION in sw.js
+const APP_V = 33; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -77,7 +77,9 @@ export function fmt(fils) {
 export function parseJOD(input) {
   let s = String(input ?? '').trim()
     .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d))
-    .replace(/[٫,،]/g, '.').replace(/\s+/g, '');
+    .replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069\s]/g, '').replace(/^(jod|jd|دينار|د\.?أ\.?)|(jod|jd|دينار|د\.?أ\.?)$/gi, '');
+  if (/^\d{1,3}([,٬،]\d{3})+[.٫]\d+$/.test(s)) s = s.replace(/[,٬،]/g, ''); // 1,250.500
+  s = s.replace(/[٫,،]/g, '.').replace(/(\.\d{3})0+$/, '$1'); // 12.7500 = 12.750
   if (!s || s === '.' || !/^\d*(\.\d{0,3})?$/.test(s)) return null;
   const [a, b = ''] = s.split('.');
   return parseInt(a || '0', 10) * 1000 + parseInt((b + '000').slice(0, 3), 10);
@@ -116,6 +118,13 @@ addEventListener('unhandledrejection', e => {
   if (e.reason?.name === 'NotAllowedError') return; // camera or sound refused by the person
   toast(`ما زبطت العملية وما انحفظ شي. جرّب كمان مرة، وإذا ضلت صوّر هالرسالة (${errText(e.reason)})`, true);
 });
+
+if (window.visualViewport) {
+  const fit = () => document.documentElement.style.setProperty('--kb', `${Math.max(0, Math.round(innerHeight - visualViewport.height - visualViewport.offsetTop))}px`);
+  visualViewport.addEventListener('resize', fit); visualViewport.addEventListener('scroll', fit);
+}
+new MutationObserver(list => { for (const x of list) if (x.target.matches('p.warn') && !x.target.hidden) setTimeout(() => { x.target.parentElement?.querySelector('.btn-primary.btn-big')?.scrollIntoView({ block: 'nearest' }); x.target.scrollIntoView({ block: 'nearest' }); }, 0); })
+  .observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
 
 /* ---------- modals (stacked) ---------- */
 function openModal(html, onMount) {
@@ -210,6 +219,33 @@ function bindKeypad(root, onSubmit, autofocus = true) {
   });
   if (autofocus) setTimeout(() => input.focus(), 50);
   return input;
+}
+// Five wrong tries on one name: wait, longer each time, so a number cannot be guessed by trying them all. Returns what to say, or null when right.
+async function tryPin(u, pin) {
+  const TRY = `hufhuf-try-${u.id}`, tr = kept(TRY) || { n: 0, until: 0 };
+  if (tr.until > Date.now()) return `محاولات كثيرة. استنى ${Math.ceil((tr.until - Date.now()) / 1000)} ثانية`;
+  if (await checkPin(u, pin)) { keep(TRY, null); return null; }
+  const n = tr.n + 1; keep(TRY, { n, until: n >= 5 ? Date.now() + Math.min(900, 30 * 2 ** (n - 5)) * 1000 : 0 });
+  return n >= 5 ? 'الرقم غلط خمس مرات أو أكثر. استنى شوي وجرّب' : 'الرقم غلط';
+}
+// A saved barcode is changed only by the person who opened the shift, with their own password.
+function askOpener(p) {
+  const u = S.shift && S.users.find(x => x.id === S.shift.userId && x.active);
+  if (!u) { toast('تغيير الباركود بده شفت مفتوح وكلمة سر اللي فتحه', true); return Promise.resolve(false); }
+  return new Promise(resolve => {
+    let yes = false;
+    const back = openModal(`<h2>🔒 تغيير باركود ${closeBtn}</h2>
+      <p>الباركود المحفوظ لـ <b>${esc(p.name)}</b> ما بيتغيّر إلا من فاتح الشفت: <b>${esc(S.shift.userName)}</b>.</p>
+      <form id="own"><label>كلمة سر فاتح الشفت</label><input name="opin" type="password" inputmode="numeric" class="num" autocomplete="off" autofocus>
+      <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px">تأكيد</button></form>`, m => {
+      m.querySelector('#own').addEventListener('submit', async e => {
+        e.preventDefault(); const i = e.target.opin, wrong = await tryPin(u, i.value);
+        if (wrong) { const w = e.target.querySelector('.warn'); w.hidden = false; w.textContent = wrong; i.value = ''; i.focus(); return; }
+        yes = true; closeModal(back);
+      });
+    });
+    back._onClose = () => resolve(yes);
+  });
 }
 async function checkPin(user, pin) {
   return user && user.active && (await hashPin(user.salt, pin)) === user.pinHash;
@@ -390,14 +426,7 @@ function renderLogin() {
   pinInput = bindKeypad(card, async (pin, reset) => {
     const u = S.users.find(x => x.id === sel);
     if (!u) { toast('اختار اسمك أول', true); return; }
-    // Five wrong tries on one name: wait, longer each time, so a number cannot be guessed by trying them all.
-    const TRY = `hufhuf-try-${u.id}`, tr = kept(TRY) || { n: 0, until: 0 };
-    if (tr.until > Date.now()) { reset(); toast(`محاولات كثيرة. استنى ${Math.ceil((tr.until - Date.now()) / 1000)} ثانية`, true); return; }
-    if (!(await checkPin(u, pin))) {
-      const n = tr.n + 1; keep(TRY, { n, until: n >= 5 ? Date.now() + Math.min(900, 30 * 2 ** (n - 5)) * 1000 : 0 });
-      reset(); toast(n >= 5 ? 'الرقم غلط خمس مرات أو أكثر. استنى شوي وجرّب' : 'الرقم غلط', true); return;
-    }
-    keep(TRY, null);
+    const wrong = await tryPin(u, pin); if (wrong) { reset(); toast(wrong, true); return; }
     // The shared account: who is it now? Asked before anything opens, so every shift, sale and move carries a person's name.
     let person = null;
     if (u.askName) {
@@ -736,7 +765,7 @@ document.addEventListener('keydown', e => {
       e.preventDefault();
       const code = scanBuf;
       const el = e.target;
-      if (el && typeof el.value === 'string' && el.value.endsWith(code)) {
+      if (el && !el.readOnly && typeof el.value === 'string' && el.value.endsWith(code)) {
         el.value = el.value.slice(0, -code.length);
         el.dispatchEvent(new Event('input', { bubbles: true }));
       }
@@ -1304,7 +1333,7 @@ function bindPaid(m, outside = !S.shift) {
 async function moneyRecords() {
   const [buys, exps] = await Promise.all([db.all('purchases'), db.all('expenses')]);
   const mine = boss() ? null : await ownShiftIds();
-  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' }))].filter(r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || r.shiftId === S.shift?.id)))
+  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' }))].filter(r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || !r.shiftId || r.shiftId === S.shift?.id)))
     .sort((a, b) => b.at.localeCompare(a.at));
 }
 
@@ -1449,9 +1478,9 @@ async function openPurchaseSheet(buf, after) {
 async function openInvoice(d, after) {
   const same = (await db.all('purchases')).filter(r => r.id === `inv-${d.no}` || r.id.startsWith(`inv-${d.no}~`));
   // Two suppliers can use the same number: it is the same invoice only if the supplier or the total also match.
-  const old = same.find(r => r.totalFils === d.totalFils || norm(r.supplier) === norm(d.supplier));
+  const old = same.find(r => !r.voidedAt && (r.totalFils === d.totalFils || norm(r.supplier) === norm(d.supplier)));
   if (same.length && !old) d.idSuffix = `~${same.length + 1}`;
-  if (old) { toast(old.voidedAt ? 'هاي الفاتورة دخلت قبل وانلغت' : `هاي الفاتورة مسجّلة من قبل (${old.userName})`, true); return; }
+  if (old) { toast(`هاي الفاتورة مسجّلة من قبل (${old.userName})`, true); return; }
   // The same invoice typed by hand, or taken from another file, has another number: same day and same total is enough to stop and ask.
   const twin = (await db.all('purchases')).find(r => !r.voidedAt && !r.legacy && r.totalFils === d.totalFils && dayOf(r.at) === dayOf(d.at));
   if (twin && !(await confirmModal('يمكن مسجّلة من قبل', `في مشتريات بنفس اليوم ونفس المجموع <b class="num">${fmt(twin.totalFils)}</b> سجّلها ${esc(twin.userName)}${twin.supplier ? ` (${esc(twin.supplier)})` : ''}. إذا دخلت مرتين بيتضاعف المخزون.`, 'هاي فاتورة ثانية، كمّل', true))) return;
@@ -1616,7 +1645,7 @@ function openPurchase(after, inv = null, draft = null) {
       const warn = m.querySelector('p.warn');
       if (!lines.length) { warn.hidden = false; warn.textContent = 'زيد صنف واحد على الأقل'; return; }
       const open = lines.filter(l => !l.product).length;
-      if (open) { warn.hidden = false; warn.textContent = `في ${open} صنف لسا مش معروف: اكبس "اختار" جنبه`; toast(warn.textContent, true); return; }
+      if (open) { warn.hidden = false; warn.textContent = `في ${open} صنف لسا مش معروف: اكبس "اختار" جنبه`; toast(warn.textContent, true); m.querySelector('#plines .btn-primary[data-fix]')?.scrollIntoView({ block: 'center' }); return; }
       const btn = m.querySelector('#psave'); if (btn.disabled) return; btn.disabled = true; btn.textContent = 'عم نحفظ…'; warn.hidden = true;
       const stop = t => { btn.disabled = false; btn.textContent = 'حفظ المشتريات'; warn.hidden = false; warn.textContent = t; toast(t, true); };
       let rec;
@@ -1625,7 +1654,12 @@ function openPurchase(after, inv = null, draft = null) {
         const fresh = new Map((await db.all('products')).map(p => [p.sku, p]));
         for (const p of new Set(lines.filter(l => l.isNew).map(l => l.product))) {
           const clash = p.barcode && byCode(p.barcode, [...fresh.values()]);
-          if (clash) { stop(`الباركود تبع "${p.name}" صار مربوط بـ "${clash.name}". احذفه من هون وزيد "${clash.name}" من الأصناف المسجّلة`); return; }
+          if (clash) {
+            const how = await chooseModal(`الباركود تبع "${p.name}" مربوط بـ "${clash.name}"`, [['same', `نفس الصنف: سجّلها على ${clash.name}`], ['new', 'صنف ثاني: احفظه بدون باركود']]);
+            if (!how) { stop('اختار شو نعمل بالباركود، وبعدها اكبس حفظ'); return; }
+            if (how === 'same') { S.unsaved = S.unsaved.filter(x => x !== p); for (const l of lines) if (l.product === p) Object.assign(l, { product: clash, sku: clash.sku, name: clash.name, isNew: false }); continue; }
+            p.barcode = null;
+          }
           if (fresh.has(p.sku)) p.sku = nextSku([...fresh.keys()]);
           fresh.set(p.sku, p);
         }
@@ -1689,7 +1723,7 @@ function purchaseLine(p, barcode = null, was = null) {
           <label>التصنيف</label><select name="category">${catOptions()}</select>
           <div id="sell"><label>سعر البيع (دينار)</label><input name="price" inputmode="decimal" class="num" autocomplete="off"></div>
           <label>الباركود (اختياري)</label><div class="row"><input name="barcode" data-scan-target class="num" value="${esc(barcode)}" autocomplete="off"><button type="button" data-cam style="flex:none">📷</button></div>`
-        : `<p class="muted">${!boss() ? '' : p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? ` · سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
+        : `<p class="muted">${!boss() ? '' : p.cost_fils != null ? `آخر تكلفة للحبة: <span class="num">${fmt(p.cost_fils)}</span>` : 'أول مرة بتسجّل تكلفته.'}${p.price_fils != null && p.status !== 'supply' ? `${boss() ? ' · ' : ''}سعر البيع <span class="num">${fmt(p.price_fils)}</span>` : ''}${visible(p) || p.status === 'supply' ? '' : '<br><span class="warn">هالصنف موقوف، وما بيطلع بشاشة البيع</span>'}</p>`}
         <div class="row"><div><label>بالعلبة/الكرتونة؟ كم حبة فيها</label><input name="per" inputmode="numeric" class="num" value="${esc(was?.per ?? p?.pack_size ?? '')}" placeholder="فاضي = بالحبة" autocomplete="off"></div></div>
         <div class="seg" id="kq" ${isKiloItem(p) ? '' : 'hidden'}><button type="button" data-kg="0.25">ربع كيلو</button><button type="button" data-kg="0.5">نص كيلو</button><button type="button" data-kg="1">كيلو</button><button type="button" data-kg="2">2 كيلو</button></div>
         <div class="row"><div><label id="qlbl">${isKiloItem(p) ? 'الوزن (كيلو)' : 'الكمية'}</label><input name="qty" inputmode="decimal" class="num" value="${esc(was?.qty)}" ${isNew ? '' : 'autofocus'} autocomplete="off"></div>
@@ -1735,6 +1769,7 @@ function purchaseLine(p, barcode = null, was = null) {
       f.addEventListener('submit', e => {
         e.preventDefault();
         const warn = m.querySelector('p.warn'); const say = (t, x) => { warn.hidden = false; warn.innerHTML = esc(t) + (x ? `<br>${useBtn(x, `استعمل ${x.name}`)}` : ''); };
+        if (!isKiloItem(p) && [f.qty.value, f.per.value].some(v => /^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(v))) return say('اكتب العدد بدون فاصلة، مثلاً 1000');
         const per = parseQty(f.per.value); if (f.per.value.trim() && !per) return say('عدد الحبات بالعلبة لازم يكون رقم، مثلاً 24');
         const boxes = parseQty(f.qty.value); if (!boxes) return say(per ? 'اكتب كم علبة' : 'اكتب الكمية، مثلاً 10');
         const qty = per ? boxes * per : boxes;
@@ -2056,6 +2091,7 @@ function adminStock(body, focus) {
       for (const [sku, c] of counts) {
         const n = parseCount(c.text);
         if (n === undefined || held.has(sku)) continue;
+        if (/^\s*[\d٠-٩]{1,3}[,،٬٫.][\d٠-٩]{3}\s*$/.test(c.text) && !isKiloItem(S.products.find(x => x.sku === sku))) { bad.push(`${nameOf(sku)}: اكتب العدد "${c.text}" بدون فاصلة، مثلاً 1000`); continue; }
         if (n === null) { bad.push(`${nameOf(sku)}: العدد "${c.text}" مش رقم`); continue; }
         // Compared with the stock at the moment it was typed, so cups sold while counting are still taken off.
         const was = stockOf(moves.filter(m => m.sku === sku && m.at <= c.at));
@@ -2727,7 +2763,8 @@ async function restoreFromLog() {
     w.more = w.more || new Set();
     if (e.type === 'barcode_link') { if (d.extra) { w.more.add(d.barcode); want.set(d.sku, w); continue; } w.barcode = d.barcode ?? null; }
     else if (d.after) {
-      for (const k of ['barcode', 'price_fils', 'cost_fils']) if (k in d.after && (d.after[k] ?? null) !== (d.before?.[k] ?? null)) w[k] = d.after[k] ?? null; // only what that edit changed
+      if (d.after.barcode) w.barcode = d.after.barcode;
+      for (const k of ['price_fils', 'cost_fils']) if (k in d.after && (d.after[k] ?? null) !== (d.before?.[k] ?? null)) w[k] = d.after[k] ?? null; // only what that edit changed
       for (const c of d.after.more || []) w.more.add(c);
       for (const c of d.before?.more || []) if (!(d.after.more || []).includes(c)) w.more.delete(c);
     }
@@ -2737,20 +2774,20 @@ async function restoreFromLog() {
   for (const [sku, w] of want) {
     const p = S.products.find(x => x.sku === sku); if (!p) continue;
     const diff = {};
-    const free = c => { const o = byCode(c); return !o || o.sku === sku; }; // now on another item: leave it there
-    for (const k of ['price_fils', 'cost_fils']) if (w[k] != null && w[k] !== p[k]) diff[k] = w[k];
+    const free = c => { const o = byCode(c); return (!o || o.sku === sku) && !p.bx?.[c]; }; // bx: changed on purpose // now on another item: leave it there
+    for (const k of ['price_fils', 'cost_fils']) if (w[k] != null && p[k] == null) diff[k] = w[k];
     if (w.barcode && !hasCode(p, w.barcode) && free(w.barcode)) { if (p.barcode) w.more.add(w.barcode); else diff.barcode = w.barcode; }
     const extra = [...w.more].filter(c => c && !hasCode({ ...p, ...diff }, c) && free(c)); if (extra.length) diff.more_barcodes = [...(p.more_barcodes || []), ...extra];
     if (Object.keys(diff).length) changes.push({ p, diff, by: w.by });
   }
-  if (!changes.length) { toast('كل الباركودات والأسعار مطابقة لآخر شي انكتب بالسجل ✓'); return; }
+  if (!changes.length) { toast('ما في باركود ولا سعر ناقص بالسجل ✓'); return; }
   const money = v => (v != null ? fmt(v) : '—');
   const list = changes.map(c => `<b>${esc(c.p.name)}</b>: ${[
     'barcode' in c.diff ? `باركود ${esc(c.p.barcode || '—')} ← ${esc(c.diff.barcode || '—')}` : '',
     c.diff.more_barcodes ? `باركود ثاني ${esc(c.diff.more_barcodes.join('، '))}` : '',
     'price_fils' in c.diff ? `سعر ${money(c.p.price_fils)} ← ${money(c.diff.price_fils)}` : '',
     'cost_fils' in c.diff ? `تكلفة ${money(c.p.cost_fils)} ← ${money(c.diff.cost_fils)}` : ''].filter(Boolean).join('، ')} <span class="muted">(${esc(c.by || '')})</span>`).join('<br>');
-  if (!(await confirmModal('رجّع من السجل', `${changes.length} صنف رح يرجع لآخر قيمة انكتبت بالسجل:<br><br>${list}`, 'رجّعهم'))) return;
+  if (!(await confirmModal('رجّع من السجل', `${changes.length} صنف رح يتعبّى الناقص فيه بس، والموجود ما بيتغيّر:<br><br>${list}`, 'رجّعهم'))) return;
   const at = nowISO();
   const ops = changes.map(c => ({ store: 'products', value: { ...c.p, ...c.diff, updatedAt: at } }));
   ops.push(logEvent('restore_from_log', { items: changes.map(c => ({ sku: c.p.sku, ...c.diff })) }));
@@ -2760,7 +2797,7 @@ async function restoreFromLog() {
 
 function adminProducts(body) {
   let filter = 'all';
-  body.innerHTML = `<button class="btn-big" id="rlog" ${boss() ? '' : 'hidden'} style="margin-bottom:8px">♻️ رجّع الباركودات والأسعار من السجل</button>
+  body.innerHTML = `<button class="btn-big" id="rlog" ${boss() ? '' : 'hidden'} style="margin-bottom:8px">♻️ رجّع الباركودات والأسعار الناقصة من السجل</button>
     <div class="row"><input id="aq" type="search" placeholder="ابحث" autocomplete="off"><button class="btn-primary" id="newp" style="flex:none">+ صنف</button></div>
     <div class="seg" id="af" style="margin-top:8px">
       <button data-f="all" aria-pressed="true">الكل</button><button data-f="review">سعر بحاجة مراجعة</button>
@@ -2802,8 +2839,8 @@ function editProduct(p, after) {
       ${isLoose(p) ? `<label>سعر السيجارتين مع بعض (دينار)</label><input name="pair" inputmode="decimal" class="num" value="${p.pair_fils ? fmt(p.pair_fils) : ''}" placeholder="فاضي = بدون سعر خاص" autocomplete="off">` : ''}
       ${!boss() && p?.cost_fils != null ? '' : '<label>التكلفة للحبة (دينار، اختياري)</label>'}<input ${!boss() && p?.cost_fils != null ? 'hidden' : ''} name="cost" inputmode="decimal" class="num" value="${boss() && p?.cost_fils != null ? fmt(p.cost_fils) : ''}" placeholder="بتنحسب لحالها من المشتريات" autocomplete="off">
       <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="byw" ${p?.by_weight ? 'checked' : ''} style="width:auto"> بينباع بالوزن (السعر والتكلفة للكيلو)</label>
-      <label>الباركود (امسحه وهو بهذا الحقل)</label>
-      <div class="row"><input name="barcode" data-scan-target class="num" value="${esc(p?.barcode)}" autocomplete="off"><button type="button" id="cam" style="flex:none">📷</button></div>
+      <label>${p?.barcode ? 'الباركود (محفوظ. الكاميرا بتزيد باركود ثاني)' : 'الباركود (امسحه وهو بهذا الحقل)'}</label>
+      <div class="row"><input name="barcode" ${p?.barcode ? 'readonly' : 'data-scan-target'} class="num" value="${esc(p?.barcode)}" autocomplete="off">${p?.barcode ? '<button type="button" id="chg" style="flex:none">🔒 تغيير</button>' : ''}<button type="button" id="cam" style="flex:none">📷</button></div>
       <div id="more"></div>
       <label>الحالة</label><select name="status">
         ${['confirmed', 'review_variant_price', 'inactive'].concat(p && !['confirmed', 'review_variant_price', 'inactive'].includes(p.status) ? [p.status] : [])
@@ -2813,9 +2850,15 @@ function editProduct(p, after) {
     </form>`, (m, b0) => {
     const form = m.querySelector('#pf');
     form.barcode.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
-    let more = [...(p?.more_barcodes || [])];
-    const drawMore = () => { m.querySelector('#more').innerHTML = more.length ? `<p class="muted" style="font-size:.85rem">باركودات ثانية لنفس الصنف:</p><div class="chips">${more.map((c, i) => `<button type="button" class="chip" data-un="${i}"><span class="num">${esc(c)}</span> ✕</button>`).join('')}</div>` : ''; };
+    let more = [...(p?.more_barcodes || [])], unlocked = false;
+    const fixed = c => !unlocked && codesOf(p || {}).includes(c);
+    const drawMore = () => { m.querySelector('#more').innerHTML = more.length ? `<p class="muted" style="font-size:.85rem">باركودات ثانية لنفس الصنف:</p><div class="chips">${more.map((c, i) => `${fixed(c) ? `<span class="chip">🔒 <span class="num">${esc(c)}</span></span>` : `<button type="button" class="chip" data-un="${i}"><span class="num">${esc(c)}</span> ✕</button>`}`).join('')}</div>` : ''; };
     drawMore(); m.querySelector('#more').addEventListener('click', e => { const b = e.target.closest('[data-un]'); if (b) { more.splice(+b.dataset.un, 1); drawMore(); } });
+    m.querySelector('#chg')?.addEventListener('click', async () => {
+      if (unlocked || !(await askOpener(p))) return;
+      unlocked = true; m.querySelector('#chg').remove(); form.barcode.readOnly = false; form.barcode.dataset.scanTarget = ''; form.barcode.select(); drawMore();
+      toast('اكتب الباركود الجديد مكان القديم، وبعدها حفظ');
+    });
     // A scan never replaces the barcode that is already there: it is added as a second one.
     const scan = code => { if (!form.barcode.value.trim()) form.barcode.value = code; else if (codeKey(form.barcode.value) !== codeKey(code) && !more.some(c => codeKey(c) === codeKey(code))) { more.push(code); drawMore(); toast('انزاد كباركود ثاني، والأول ضل مثل ما هو'); } };
     b0._onScan = scan; m.querySelector('#cam').onclick = () => openScanner(scan);
@@ -2836,7 +2879,9 @@ function editProduct(p, after) {
       const barcode = cleanCode(form.barcode.value) || null;
       for (const c of [barcode, ...more].filter(Boolean)) { const clash = byCode(c, S.products.filter(x => x.sku !== p?.sku)); if (clash) return say(`الباركود ${c} مربوط بـ ${clash.name}.`, isNew ? clash : null); }
       const gone = p ? codesOf(p).filter(c => !hasCode({ barcode, more_barcodes: more }, c)) : [];
-      if (gone.length && !(await confirmModal('شيل باركود', `الباركود <b class="num">${gone.map(esc).join('، ')}</b> رح ينشال من ${esc(p.name)}. متأكد؟`, 'شيله', true))) return;
+      if (p?.barcode && !barcode) return say('الباركود الأول ما بينشطب. اكتب الجديد مكانه، أو رجّع القديم: ' + p.barcode);
+      if (gone.length && !unlocked) return say('الباركود المحفوظ ما بيتغيّر إلا بكلمة سر فاتح الشفت: اكبس 🔒 تغيير');
+      if (gone.length && !(await confirmModal('تغيير باركود', `الباركود <b class="num">${gone.map(esc).join('، ')}</b> رح يتغيّر عند ${esc(p.name)}${barcode !== p.barcode ? ` ويصير <b class="num">${esc(barcode)}</b>` : ''}. متأكد؟`, 'غيّره', true))) return;
       btn.disabled = true;
       try {
         const category = form.category.value, sku = p?.sku ?? nextSku();
@@ -2845,7 +2890,7 @@ function editProduct(p, after) {
         const now = p ? (await db.get('products', p.sku)) || p : { units_per_pack: null, parent_sku: null, sku }, updated = { ...now };
         for (const k in typed) if (!p || JSON.stringify(typed[k] ?? null) !== JSON.stringify(p[k] ?? null)) updated[k] = typed[k];
         updated.updatedAt = nowISO();
-        await db.putMany([{ store: 'products', value: updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, barcode: now.barcode, more: now.more_barcodes, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, barcode: updated.barcode, more: updated.more_barcodes, status: updated.status } })]);
+        await db.putMany([{ store: 'products', value: gone.length ? { ...updated, codeChange: true } : updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, barcode: now.barcode, more: now.more_barcodes, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, barcode: updated.barcode, more: updated.more_barcodes, status: updated.status } })]);
       } catch (e) { btn.disabled = false; return say(`ما انحفظ. اكبس حفظ كمان مرة (${errText(e)})`); }
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();

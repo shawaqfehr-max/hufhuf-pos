@@ -114,12 +114,24 @@ const same = (a, b) => canon(a) === canon(b);
 const OWN = ['sku', 'updatedAt', 'fs', 'bx'];
 const codes = p => [p.barcode, ...(p.more_barcodes || [])].filter(Boolean);
 const after = (iso, prev) => (!prev || iso > prev ? iso : new Date(Date.parse(prev) + 1).toISOString()); // a phone whose clock is behind still counts as later
-export function stampProduct(cur, value) {
-  if (!cur || isSeedCopy(value)) return value;
+// A saved barcode is never taken off or replaced, whatever screen saves the item: a different code is added as a second one.
+// The only way is codeChange, set by the item screen after the shift opener's password.
+export function keepCodes(cur, value) {
+  const { codeChange, ...v } = value;
+  if (!cur || codeChange) return v;
+  const had = codes(cur), first = cur.barcode || v.barcode || null, all = [...new Set([...had, ...codes(v)])].filter(c => c !== first);
+  if (cur.barcode || had.length) { v.barcode = first; if (all.length) v.more_barcodes = all; else delete v.more_barcodes; }
+  return v;
+}
+export function stampProduct(cur, raw) {
+  if (isSeedCopy(raw) && !cur) return raw;
+  const value = keepCodes(cur, raw);
+  if (!cur || (isSeedCopy(value) && !codes(value).length)) return value;
   const at = after(value.updatedAt || new Date().toISOString(), cur.updatedAt), fs = { ...cur.fs }, bx = { ...cur.bx };
   for (const k of new Set([...Object.keys(cur), ...Object.keys(value)])) if (!OWN.includes(k) && !same(cur[k], value[k])) fs[k] = at;
   for (const c of codes(cur)) if (!codes(value).includes(c)) bx[c] = at;
   for (const c of codes(value)) delete bx[c];
+  if (raw.codeChange && cur.barcode !== value.barcode) fs.first = at;
   const out = { ...value, updatedAt: at, fs };
   if (Object.keys(bx).length) out.bx = bx; else delete out.bx;
   return out;
@@ -136,12 +148,19 @@ export function mergeProducts(a, b) {
     if (at(o, k) === at(n, k) && n[k] == null && o[k] != null && ['barcode', 'price_fils', 'cost_fils'].includes(k)) from = o; // an empty value never wins by itself
     if (from[k] !== undefined) out[k] = from[k];
   }
+  // The first barcode stays first: between two, the one saved earlier wins and the other becomes the second.
+  // A change made on purpose (fs.first = when) beats both, and what it replaced (bx) does not come back.
+  const off = (p, other) => !p.barcode || (other.bx?.[p.barcode] || '') > at(p, 'barcode');
+  const offN = off(n, o), offO = off(o, n), codeOf = offN && offO ? (at(o, 'barcode') > at(n, 'barcode') ? o : n) : offN ? o : offO ? n : at(n, 'first') !== at(o, 'first') ? (at(n, 'first') > at(o, 'first') ? n : o) : at(n, 'barcode') < at(o, 'barcode') ? n : o;
+  out.barcode = offN && offO ? null : codeOf.barcode;
   // Barcodes of both copies stay, except one that was taken off on purpose later than it was put on.
   const more = [], keep = (p, other) => { for (const [i, c] of [p.barcode, ...(p.more_barcodes || [])].entries()) if (c && c !== out.barcode && !more.includes(c) && !((other.bx?.[c] || '') > at(p, i ? 'more_barcodes' : 'barcode'))) more.push(c); };
   keep(n, o); keep(o, n);
   if (more.length) out.more_barcodes = more;
   out.sku = n.sku; out.updatedAt = n.updatedAt;
   const fs = latest('fs'), bx = latest('bx');
+  if (at(codeOf, 'barcode')) fs.barcode = at(codeOf, 'barcode'); else delete fs.barcode;
+  for (const p of [n, o]) if (p !== codeOf && p.barcode && more.includes(p.barcode) && at(p, 'barcode') > (fs.more_barcodes || '')) fs.more_barcodes = at(p, 'barcode');
   if (Object.keys(fs).length) out.fs = fs;
   if (Object.keys(bx).length) out.bx = bx;
   return out;
