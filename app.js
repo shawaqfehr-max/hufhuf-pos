@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 36; // same number as VERSION in sw.js
+const APP_V = 37; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -65,13 +65,13 @@ const cleanCode = v => String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦�
 const codeKey = v => { const c = cleanCode(v); return /^\d{8,}$/.test(c) ? c.replace(/^0+(?=\d)/, '') : c; };
 const codesOf = p => [p.barcode, ...(p.more_barcodes || [])].filter(Boolean);
 const hasCode = (p, code) => { const k = codeKey(code); return !!k && codesOf(p).some(c => codeKey(c) === k); };
-function byCode(code, list = S.products) { const hits = list.filter(p => hasCode(p, code)); return hits.find(p => visible(p)) || hits[0] || null; }
+function byCode(code, list = S.products) { const hits = list.filter(p => !p.merged_into && hasCode(p, code)); return hits.find(p => visible(p)) || hits[0] || null; }
 // The first barcode of an item is never replaced: another one is added next to it.
 const withCode = (p, code) => (hasCode(p, code) ? p : p.barcode ? { ...p, more_barcodes: [...(p.more_barcodes || []), code] } : { ...p, barcode: code });
 
 export function fmt(fils) {
   const sign = fils < 0 ? '-' : '';
-  const a = Math.abs(fils);
+  const a = Math.abs(Math.round(fils));
   return `${sign}${Math.floor(a / 1000)}.${String(a % 1000).padStart(3, '0')}`;
 }
 export function parseJOD(input) {
@@ -285,7 +285,7 @@ async function reload() {
   S.customers = (await db.all('customers')).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
   S.shift = (await db.all('shifts')).find(s => !s.closedAt) || null;
   SHOP = { ...SHOP, ...(await db.getMeta('shop', {})) };
-  await countLoose();
+  await countLoose(); await realCupCost();
 }
 
 // A phone that keeps the app open in memory never sees a new version by itself, so ask for it.
@@ -671,6 +671,46 @@ async function addOldLoose(p) {
   addLoose(S.products.find(x => x.sku === how), n);
 }
 const isLoose = p => Boolean(p?.open_from);
+// A paper cup costs what its own purchase really cost: total paid / cups in it. Older cups go first, so the price moves on when they run out.
+async function realCupCost() {
+  const c = cupItem(); if (!c) { S.cupFils = null; return; }
+  const mv = (await db.all('stock_moves')).filter(m => m.sku === c.sku), dead = new Set(mv.filter(m => m.kind === 'purchase_void').map(m => m.refId));
+  let left = stockOf(mv), unit = null;
+  for (const m of mv.filter(m => m.kind === 'purchase' && m.qty > 0 && m.costFils > 0 && !dead.has(m.refId)).sort((a, b) => b.at.localeCompare(a.at))) { unit = m.costFils / m.qty; left -= m.qty; if (left <= 0) break; }
+  S.cupFils = unit == null ? null : +unit.toFixed(1);
+}
+// Cups and sugar written as an expense ("600 كاسة ...", "10 كيلو") are goods: they go into the stock with their real cost, once, and the
+// money stays exactly as it was written. Fixed ids, so two phones doing it give one record.
+const goodsIn = e => {
+  if (e.voidedAt || e.legacy || !(e.amountFils > 0)) return null;
+  const t = `${e.kindName || ''} ${e.note || ''}`.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)), sum = re => [...t.matchAll(re)].reduce((a, m) => a + Number(m[1]), 0);
+  if (e.kind === 'cups') { const n = sum(/(\d+)\s*(?:كاس|cup)/gi); return n >= 10 ? { what: 'cup', qty: n } : null; }
+  if (e.kind === 'other' && SUGAR_RE.test(e.kindName || '')) { const n = sum(/(\d+(?:\.\d+)?)\s*(?:كيلو|كغ|kg)/gi); return n ? { what: 'sugar', qty: n } : null; }
+  return null;
+};
+let linking = false;
+async function linkExpenses() {
+  if (linking || !boss()) return false;
+  if (sync.account() && (sync.state.error || !(Date.now() - Date.parse(sync.state.lastSync) < 6e5))) return false; // only with everybody's sales on this phone
+  linking = true;
+  try {
+    const [exps, moves, sales, voids] = await Promise.all([db.all('expenses'), db.all('stock_moves'), db.all('sales'), db.all('voids')]);
+    const done = new Set(moves.map(m => m.refId)), todo = exps.map(e => [e, goodsIn(e)]).filter(([e, g]) => g && !done.has(e.id)).sort((a, b) => a[0].at.localeCompare(b[0].at)); if (!todo.length) return false;
+    const dead = new Set(voids.map(v => v.saleId)), ops = [];
+    for (const what of ['cup', 'sugar']) {
+      const mine = todo.filter(x => x[1].what === what); if (!mine.length) continue;
+      const item = what === 'cup' ? await ensureCup() : await ensureSugar(), first = mine[0][0].at, bought = moves.some(m => m.sku === item.sku && m.kind === 'purchase' && m.at < first);
+      for (const [e, g] of mine) ops.push({ store: 'stock_moves', value: { id: `link-${e.id}`, at: e.at, sku: item.sku, qty: g.qty, kind: 'purchase', refId: e.id, costFils: e.amountFils, fromExpense: true } });
+      let used = 0; if (!bought) for (const s of sales) if (s.at > first && !dead.has(s.id) && !s.legacy) for (const l of s.lines) if (l.category === 'hot' && !l.uses?.some(u => u.sku === item.sku)) used += l.qty;
+      if (what === 'sugar') used = +(used / sugarPer()).toFixed(3);
+      if (used) ops.push({ store: 'stock_moves', value: { id: `link-${mine[0][0].id}-use`, at: new Date(Date.parse(first) + 1).toISOString(), sku: item.sku, qty: -used, reason: 'use', refId: mine[0][0].id } });
+      const [e, g] = mine[mine.length - 1];
+      if (!(item.last_bought_at > e.at && item.cost_fils != null)) ops.push({ store: 'products', value: { ...item, cost_fils: Math.round(e.amountFils / g.qty), last_bought_at: e.at, updatedAt: nowISO() } });
+    }
+    ops.push(logEvent('linked', { items: todo.map(([e, g]) => `${g.what === 'cup' ? 'كاسات كرتون' : 'سكر'}: ${qtyFmt(g.qty)} بـ ${fmt(e.amountFils)}`) }));
+    await db.putMany(ops); await reload(); return true;
+  } finally { linking = false; }
+}
 async function countLoose() { // cigarettes left per kind, for the selling screen
   S.loose = new Map();
   if (!S.products.some(isLoose)) return;
@@ -1356,7 +1396,7 @@ function staffLinkSection(box) {
    Anyone signed in can record them; cancelling one needs the owner. Money paid from the
    drawer during a shift comes off what the drawer should hold at close. */
 const EXPENSE_KINDS = [
-  ['water', 'مي (قوارير / جالونات)'], ['gas', 'غاز'], ['ice', 'ثلج'], ['cups', 'كاسات وأغطية'],
+  ['water', 'مي (قوارير / جالونات)'], ['gas', 'غاز'], ['ice', 'ثلج'], ['cups', 'كاسات كرتون'],
   ['cleaning', 'تنظيف'], ['electric', 'كهربا'], ['transport', 'مواصلات وتوصيل'], ['rent', 'إيجار'],
   ['repair', 'صيانة'], ['other', 'أشي ثاني'],
 ];
@@ -1437,7 +1477,7 @@ async function moneyDetail(type, id, after) {
       const voided = { ...r, voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
       const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
       if ((await db.get(store, r.id))?.voidedAt) { closeModal(back); after?.(); toast('هاي الحركة ملغية من قبل', true); return; }
-      if (type === 'buy' && !r.legacy) { // take back exactly what this purchase added, also when a later count had already included it
+      if (!r.legacy) { // take back exactly what this purchase added, also when a later count had already included it
         const net = new Map(); for (const v of await db.all('stock_moves')) if (v.refId === r.id && ['purchase', 'purchase_late'].includes(v.kind)) net.set(v.sku, (net.get(v.sku) || 0) + v.qty);
         for (const [sku, q] of net) if (q) ops.push({ store: 'stock_moves', value: { id: uuid(), at: nowISO(), sku, qty: -q, kind: 'purchase_void', refId: r.id } });
       }
@@ -1457,19 +1497,32 @@ function openExpense(after) {
       ${paidFromHTML()}
       <label>ملاحظة (اختياري)</label><input name="note" autocomplete="off">
       <p class="warn" hidden></p>
+      <div id="goods" class="alert" hidden>هاي بضاعة بتنعدّ؟ سجّلها شراء عشان تنزل بالمخزون وتنحسب كلفتها. إذا لأ (صيانة مثلاً) اكبس حفظ كمان مرة.<button type="button" id="togoods" style="width:100%;margin-top:6px">🛒 سجّلها شراء</button></div>
       <button class="btn-primary btn-big" style="margin-top:12px">حفظ المصروف</button></form>`, m => {
     const f = m.querySelector('#ef'); const paid = bindPaid(m);
     m.querySelector('#ekind').addEventListener('click', e => {
       const b = e.target.closest('[data-k]'); if (!b) return;
+      if (b.dataset.k === 'cups') { toGoods('#add-cup'); return; }
       kind = b.dataset.k; m.querySelectorAll('#ekind [data-k]').forEach(x => x.setAttribute('aria-pressed', x === b));
       f.other.hidden = kind !== 'other'; if (kind === 'other') f.other.focus(); else f.amount.focus();
     });
+    let asked = false;
+    const maybe = () => { const t = f.other.value; return CUP_RE.test(t) ? '#add-cup' : SUGAR_RE.test(t) ? '#add-sugar' : COFFEE_RE.test(t) ? '#add-bean' : null; };
+    m.querySelector('#togoods').onclick = () => toGoods(maybe() || '#add-cup');
+    f.other.addEventListener('input', () => { asked = false; m.querySelector('#goods').hidden = true; });
+    const toGoods = async id => {
+      const total = f.amount.value.trim(), note = f.note.value.trim(), from = paid(); closeModal(back); await startPurchase(after);
+      const box = [...document.querySelectorAll('#modal-root #psave')].pop()?.parentElement; if (!box) return;
+      if (note && !box.querySelector('#pnote').value) box.querySelector('#pnote').value = note;
+      box.querySelector(`#paid [data-p="${from}"]`)?.click(); S.seed = total ? { total } : null; box.querySelector(id)?.click(); toast('هاي بضاعة: اكتب العدد والمجموع، والنظام بيحسب كلفة الوحدة');
+    };
     f.addEventListener('submit', async e => {
       e.preventDefault();
       const warn = f.querySelector('.warn'); const say = t => { warn.hidden = false; warn.textContent = t; toast(t, true); };
       const btn = f.querySelector('.btn-primary'); if (btn.disabled) return;
       warn.hidden = true;
       if (!kind) return say('اختار نوع المصروف');
+      if (kind === 'other' && !asked && maybe()) { asked = true; m.querySelector('#goods').hidden = false; return; }
       const kindName = kind === 'other' ? f.other.value.trim() : EXPENSE_KINDS.find(k => k[0] === kind)[1];
       if (!kindName) return say('اكتب شو المصروف');
       const amount = parseJOD(f.amount.value);
@@ -1628,7 +1681,7 @@ function openPurchase(after, inv = null, draft = null) {
     <label>من وين؟ (المورّد أو المحل، اختياري)</label><input id="sup" autocomplete="off">
     <div class="row" style="margin-top:10px;gap:6px">
       <button type="button" id="add-old">+ صنف مسجّل</button><button type="button" id="add-new">+ صنف جديد</button><button type="button" id="add-cam" style="flex:none">📷</button></div>
-    ${inv ? '' : '<div class="row" style="margin-top:6px;gap:6px"><button type="button" id="add-bean">☕ أكياس بن ربع</button><button type="button" id="add-cup">🥤 كاسات كرتون</button></div>'}
+    ${inv ? '' : '<div class="row" style="margin-top:6px;gap:6px"><button type="button" id="add-bean">☕ أكياس بن ربع</button><button type="button" id="add-cup">🥤 كاسات كرتون</button><button type="button" id="add-sugar">🍚 سكر</button></div>'}
     ${inv ? `<p class="muted">${inv.noNumber ? 'فاتورة بدون رقم' : `فاتورة رقم <b class="num">${esc(inv.no)}</b>`} · ${dtm(inv.at)}<br>راجع الأصناف، وبعدين احفظ. ما بينحفظ شي قبل ما تكبس حفظ.</p>`
       : '<button type="button" id="add-file" style="width:100%;margin-top:6px">📥 ارفع ملف مشتريات (إكسل)</button><input type="file" id="add-filef" accept=".xlsx,.json,application/json,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden><p style="margin:6px 0 0;font-size:.85rem"><a href="hufhuf-purchases-template.xlsx" download>⬇️ نزّل القالب الفاضي</a></p>'}
     <div class="list" id="plines" style="margin-top:8px"></div>
@@ -1659,7 +1712,7 @@ function openPurchase(after, inv = null, draft = null) {
       await db.putMany([logEvent('draft_clear', { what: 'مشتريات', items: lines.map(l => `${l.name} × ${qtyFmt(l.qty)} = ${fmt(l.totalFils)}`) })]);
       lines.length = 0; keep(buyKey(), null); closeModal(back); openPurchase(after);
     });
-    const push = l => { if (l) { lines.push(l); draw(); } };
+    const push = l => { if (l) { lines.push(l); draw(); } }, seed = () => { const s = S.seed || null; S.seed = null; return s; };
     m.querySelector('#add-file')?.addEventListener('click', () => m.querySelector('#add-filef').click());
     m.querySelector('#add-filef')?.addEventListener('change', async e => {
       const file = e.target.files[0]; e.target.value = ''; if (!file) return;
@@ -1703,7 +1756,8 @@ function openPurchase(after, inv = null, draft = null) {
     m.querySelector('#add-old').onclick = addOld;
     m.querySelector('#add-new').onclick = async () => push(await purchaseLine(null));
     m.querySelector('#add-cam').onclick = () => openScanner(addCode);
-    m.querySelector('#add-cup')?.addEventListener('click', async () => push(await purchaseLine(await ensureCup())));
+    m.querySelector('#add-cup')?.addEventListener('click', async () => push(await purchaseLine(await ensureCup(), null, seed())));
+    m.querySelector('#add-sugar')?.addEventListener('click', async () => push(await purchaseLine(await ensureSugar(), null, seed())));
     m.querySelector('#add-bean')?.addEventListener('click', async () => { const b = newest(supplies().filter(isBean)); push(await (b ? purchaseLine(b) : purchaseLine(null, null, { name: 'قهوة عميد', supply: true }))); });
     m.querySelector('#psave').onclick = async () => {
       const warn = m.querySelector('p.warn');
@@ -1889,6 +1943,11 @@ const SUGAR_RE = /سكر|sugar/i;
 const supplies = () => S.products.filter(p => p.status === 'supply');
 const newest = list => list.sort((a, b) => (b.last_bought_at || '').localeCompare(a.last_bought_at || ''))[0] || null;
 const CUP_SKU = 'HF-CUP'; // the same on every phone, so two phones can never make two of it
+async function ensureSugar() {
+  await reload();
+  if (!sugarItem()) { await db.putMany([{ store: 'products', value: { sku: 'HF-SUGAR', name: 'سكر', category: 'other', department: 'goods', price_fils: null, barcode: null, status: 'supply', by_weight: true, units_per_pack: null, parent_sku: null, updatedAt: nowISO() } }, logEvent('product_add', { sku: 'HF-SUGAR', before: null, after: { name: 'سكر' } })]); await reload(); }
+  return sugarItem();
+}
 async function ensureCup() {
   await reload();
   if (!cupItem()) { await db.putMany([{ store: 'products', value: { sku: CUP_SKU, name: 'كاسات كرتون', category: 'other', department: 'goods', price_fils: null, barcode: null, status: 'supply', units_per_pack: null, parent_sku: null, updatedAt: nowISO() } }, logEvent('product_add', { sku: CUP_SKU, before: null, after: { name: 'كاسات كرتون' } })]); await reload(); }
@@ -1915,15 +1974,15 @@ function recipeOf(p) {
   const said = r.per ?? (coffee ? (SHOP.coffee?.cupsPerKg || CUPS_PER_KG) : null); // for coffee: cups in a kilo
   return { mat, said, per: said && isBean(mat) ? said * BAG_KG : said };
 }
-const cupFils = () => HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
-const sugarPer = () => HOT().sugarPer ?? null;
+const cupFils = () => S.cupFils ?? HOT().cupFils ?? SHOP.coffee?.cupFils ?? cupItem()?.cost_fils ?? null;
+const sugarPer = () => HOT().sugarPer ?? (sugarItem() ? 100 : null); // about 10 g a cup until the shop writes its own number
 function sugarFils() { const s = sugarItem(); return s?.cost_fils != null && sugarPer() ? Math.round(s.cost_fils / sugarPer()) : null; }
 // {matFils, cup, sugar, total}; total is null while the drink's own material cost is unknown.
 function drinkCost(p) {
   const { mat, per } = recipeOf(p);
-  const matFils = mat?.cost_fils != null && per ? Math.round(mat.cost_fils / per) : null;
+  const matFils = mat?.cost_fils != null && per ? Math.round(mat.cost_fils / per) : !mat && !/قهوة/.test(p.name) ? p.cost_fils ?? null : null; // a sachet drink: the sachet's own cost
   const cup = cupFils(), sugar = sugarFils();
-  return { matFils, cup, sugar, total: matFils == null ? null : matFils + (cup ?? 0) + (sugar ?? 0) };
+  return { matFils, cup, sugar, total: matFils == null ? null : Math.round(matFils + (cup ?? 0) + (sugar ?? 0)) };
 }
 // Old days were kept as daily totals per section, without items. Their cost is estimated from the
 // margin of today's items in that section (cost / price of every item with both); unknown until costs are entered.
@@ -1946,7 +2005,7 @@ function lineCost(l) {
   if (mat && per) uses.push({ sku: mat.sku, qty: +(l.qty / per).toFixed(4) });
   const sg = sugarItem(); if (sg && sugarPer()) uses.push({ sku: sg.sku, qty: +(l.qty / sugarPer()).toFixed(4) });
   const cp = cupItem(); if (cp) uses.push({ sku: cp.sku, qty: l.qty });
-  return { costFils: drinkCost(p).total ?? p.cost_fils ?? null, uses };
+  return { costFils: drinkCost(p).total, uses };
 }
 
 // What is on the shelf = the last count + whatever moved after it. So two phones counting the same item, or a sale
@@ -2004,6 +2063,8 @@ function parseCount(v) {
 
 // The same goods entered as two items ("Lays" and "ليز"): one stays, with its barcode, name and price untouched. The other is
 // stopped (not deleted), its stock moves over, and the person says how many there really are. Old sales stay as they were.
+// What the joined item knows and the one that stays does not: its barcodes and its cost. Nothing on the one that stays is replaced.
+const carry = (a, b) => { let v = { ...b }; for (const c of codesOf(a)) v = withCode(v, c); if (v.cost_fils == null && a.cost_fils != null && !isHotDrink(a)) { v.cost_fils = a.cost_fils; if (a.last_bought_at) v.last_bought_at = a.last_bought_at; } return v; };
 async function joinItems(fromSku, toSku, typed = []) {
   await reload();
   const a = S.products.find(p => p.sku === fromSku), b = S.products.find(p => p.sku === toSku), lv = await stockLevels();
@@ -2021,6 +2082,7 @@ async function joinItems(fromSku, toSku, typed = []) {
   const was = (lv.get(b.sku)?.qty || 0) + (both ? qa : 0);
   await db.putMany([
     { store: 'products', value: { ...a, status: 'inactive', merged_into: b.sku, updatedAt: at } },
+    { store: 'products', value: { ...carry(a, b), updatedAt: at } },
     ...(kid ? [{ store: 'products', value: { ...kid, status: 'inactive', updatedAt: at } }] : []),
     ...(qa ? [mv('a', a.sku, -qa)] : []), ...(qa && both ? [mv('b', b.sku, qa)] : []),
     { store: 'stock_moves', value: { id: `${id}-n`, at: later, sku: b.sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, ...who_ } },
@@ -2199,7 +2261,7 @@ function adminStock(body, focus, match = false) {
       const at = nowISO(), ops = [], bad = [], moves = await db.all('stock_moves'), doneEdits = [], doneCounts = []; clashes = [];
       // A count belongs to the open shift; one done right after closing belongs to the shift that was just closed.
       const done = S.shift || (await db.all('shifts')).filter(s => s.closedAt > new Date(Date.now() - 3600e3).toISOString()).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0];
-      const taken = new Map(S.products.flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
+      const taken = new Map(S.products.filter(p => !p.merged_into).flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
       for (const [sku, e] of edits) {
         const p = S.products.find(x => x.sku === sku); if (!p) continue;
         let next = { ...p };
@@ -2270,6 +2332,8 @@ async function adminPerf(body, focus) {
   const [sales, voids, exps, shifts, buys, moves] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases'), db.all('stock_moves')]);
   const voided = new Set(voids.map(v => v.saleId));
   const bySku = new Map(S.products.map(p => [p.sku, p]));
+  const asGoods = new Set(moves.filter(m => m.fromExpense).map(m => m.refId)), inAt = p => moves.filter(m => p && m.sku === p.sku && m.fromExpense).map(m => m.at).sort()[0]; // expenses that are goods now: counted cup by cup, not twice
+  const cupIn = inAt(cupItem()), sugarIn = inAt(sugarItem()), late = (l, s) => (cupIn && s.at > cupIn && !l.uses?.some(u => u.sku === cupItem()?.sku) ? cupFils() ?? 0 : 0) + (sugarIn && s.at > sugarIn && !l.uses?.some(u => u.sku === sugarItem()?.sku) ? sugarFils() ?? 0 : 0);
   const since = () => {
     const d = new Date();
     if (period === 'today') { d.setHours(0, 0, 0, 0); return d.toISOString(); }
@@ -2290,7 +2354,8 @@ async function adminPerf(body, focus) {
       if (s.kind !== 'gift' && !s.legacy) { u.inv++; invoices++; }
       for (const l of s.lines) {
         const p = bySku.get(l.sku);
-        const realCost = l.legacy ? legacyCost(l) : ((l.uses?.some(u => isBean(bySku.get(u.sku)) && Math.abs(u.qty * CUPS_PER_KG - l.qty) < 0.01) ? drinkCost(p).total : l.costFils) ?? (isHotDrink(p) ? drinkCost(p).total : null) ?? (p?.cost_fils != null ? p.cost_fils * perLine(l) : null));
+        const hot = isHotDrink(p), redo = hot && (l.costFils == null || l.costFils > 3 * l.listFils || l.uses?.some(u => isBean(bySku.get(u.sku)) && Math.abs(u.qty * CUPS_PER_KG - l.qty) < 0.01)); // saved with a kilo's price or the old recipe
+        const realCost = l.legacy ? legacyCost(l) : hot ? (redo ? drinkCost(p).total : l.costFils + late(l, s)) : l.costFils ?? (p?.cost_fils != null ? p.cost_fils * perLine(l) : null);
         // No cost entered yet: count it at its selling price (no profit) until the real cost is entered.
         const unitCost = realCost ?? l.listFils ?? l.unitFils;
         if (realCost == null) assumedRev += l.qty * l.unitFils;
@@ -2326,8 +2391,9 @@ async function adminPerf(body, focus) {
     for (const s of sales) if (s.at >= from && !voided.has(s.id)) for (const l of s.lines) if (l.category === 'hot') { cups += l.qty; hotRev += l.qty * l.unitFils; }
     for (const b of buys) if (b.at >= from && !b.voidedAt && !b.legacy) for (const l of b.lines) {
       const p = bySku.get(l.sku);
-      if (p?.status === 'supply' && p.category === 'hot') { hotMat += l.totalFils; }
+      if (p?.status === 'supply' && (p.category === 'hot' || p === cupItem() || p === sugarItem())) { hotMat += l.totalFils; }
     }
+    for (const e of exps) if (asGoods.has(e.id) && !e.voidedAt && e.at >= from) hotMat += e.amountFils;
     const kiloHTML = coffeeKiloHTML(sales, voided, buys, moves, bySku);
     const coffeeHTML = kiloHTML + (cups || hotMat ? `<h3>☕ كل الساخن (البيع مقابل كل المواد المشتراة)</h3>
       <div class="kv">
@@ -2340,8 +2406,8 @@ async function adminPerf(body, focus) {
       </div>
       <p class="muted" style="font-size:.8rem">بيعتمد على تسجيل مشتريات مواد الساخن كـ "مواد للقهوة" بتصنيف ساخن. على فترة قصيرة ممكن يطلع مقلوب لأنك بتشتري قبل ما تبيع؛ على شهر بيصير دقيق.</p>` : '')
       || (focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '');
-    const expTotal = exps.filter(e => !e.voidedAt && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
-    for (const e of exps) if (!e.voidedAt && e.at >= from) { const dd = days.get(dayOf(e.at)) || { rev: 0, cost: 0, inv: 0, exp: 0 }; dd.exp += e.amountFils; days.set(dayOf(e.at), dd); }
+    const expTotal = exps.filter(e => !e.voidedAt && !asGoods.has(e.id) && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
+    for (const e of exps) if (!e.voidedAt && !asGoods.has(e.id) && e.at >= from) { const dd = days.get(dayOf(e.at)) || { rev: 0, cost: 0, inv: 0, exp: 0 }; dd.exp += e.amountFils; days.set(dayOf(e.at), dd); }
     const dayHTML = `<h3>📅 يوم بيوم</h3><table class="ptable"><tr><th>اليوم</th><th>فواتير</th><th>مبيعات</th><th>ربح البيع</th><th>مصاريف</th><th>الصافي</th></tr>
       ${[...days.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([d, v]) => `<tr><td>${d}</td><td class="num">${v.inv || '—'}</td><td class="num">${fmt(v.rev)}</td>
         <td class="num ${tone(v.rev - v.cost)}">${fmt(v.rev - v.cost)}</td><td class="num">${v.exp ? fmt(v.exp) : '—'}</td><td class="num ${tone(v.rev - v.cost - v.exp)}">${fmt(v.rev - v.cost - v.exp)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">ما في حركة</td></tr>'}</table>`;
@@ -2589,21 +2655,23 @@ async function findTasks() {
   const dead = new Set(voids.map(v => v.saleId)), sold = new Map(), out = [], ago = h => new Date(Date.now() - h * 3600e3).toISOString();
   for (const s of sales) if (!dead.has(s.id)) for (const l of s.lines) if (l.sku) sold.set(l.sku, (sold.get(l.sku) || 0) + l.qty * perLine(l));
   const hot = (a, b) => (sold.get(b.sku) || 0) - (sold.get(a.sku) || 0);
-  const goods = S.products.filter(p => visible(p) && !p.price_presets), stocked = S.products.filter(p => (visible(p) || p.status === 'supply') && !p.price_presets && !isHotDrink(p));
+  const real = p => !p.price_presets && !isService(p) && !(p.category === 'tobacco_loose' && !p.open_from);
+  const goods = S.products.filter(p => visible(p) && !p.price_presets), stocked = S.products.filter(p => (visible(p) || p.status === 'supply') && real(p) && !isHotDrink(p));
   const item = f => p => ({ sku: p.sku, name: p.name, info: f?.(p) || '' });
   const add = (icon, title, how, rows, go) => { if (rows.length) out.push({ icon, title, how, rows, go }); };
-  add('🔴', 'أصناف بدون سعر بيع', 'اكبس على الصنف واكتب سعره', goods.filter(p => p.price_fils == null).map(item()), 'product');
   add('🔴', 'مخزونها بالسالب', 'انباع منها أكثر من المسجّل: ناقص فاتورة شراء أو جرد', stocked.filter(p => (lv.get(p.sku)?.qty ?? 0) < 0 && lv.get(p.sku)?.known).map(item(p => qtyFmt(+lv.get(p.sku).qty.toFixed(3)))), 'stock');
-  add('🟠', 'بتنباع وعددها مش مسجّل', 'اعمللها جرد، أو سجّل فاتورة شرائها', stocked.filter(p => sold.has(p.sku) && !lv.get(p.sku)?.known).sort(hot).map(item(p => `انباع ${qtyFmt(sold.get(p.sku))}`)), 'stock');
-  add('🟠', 'أصناف بدون كلفة', 'سجّل شراءها أو اكتب الكلفة، عشان الربح ينحسب صح', stocked.filter(p => p.cost_fils == null && (sold.has(p.sku) || lv.get(p.sku)?.known)).sort(hot).map(item()), 'product');
-  const drinks = S.products.filter(p => isHotDrink(p) && visible(p) && drinkCost(p).total == null);
-  add('🟠', 'مشروبات ساخنة كلفتها مش كاملة', 'لازم شراء المادة مسجّل كـ "مواد للقهوة"، وعدد الكاسات من ⚙️ المحل', drinks.map(item()), boss() ? 'shop' : null);
+  const lack = p => { const hot1 = isHotDrink(p), own = hot1 && recipeOf(p).mat; return [
+    visible(p) && p.price_fils == null && 'السعر',
+    !own && (hot1 ? drinkCost(p).total == null && sold.has(p.sku) : p.cost_fils == null && (sold.has(p.sku) || lv.get(p.sku)?.known)) && 'الكلفة',
+    !hot1 && sold.has(p.sku) && !lv.get(p.sku)?.known && 'العدد',
+    !hot1 && p.status !== 'supply' && !isLoose(p) && !p.no_barcode && !codesOf(p).length && 'الباركود'].filter(Boolean); };
+  const gaps = S.products.filter(p => (visible(p) || p.status === 'supply') && real(p)).map(p => [p, lack(p)]).filter(x => x[1].length).sort((a, b) => hot(a[0], b[0]));
+  add('🟠', 'أصناف ناقصها معلومات', 'كل صنف مرة وحدة: افتحه، عبّي اللي مكتوب جنبه، واكبس حفظ. اللي بينباع أكثر بالأول', gaps.map(([p, x]) => ({ sku: p.sku, name: p.name, info: 'ناقص: ' + x.join('، '), count: x.length === 1 && x[0] === 'العدد' })), 'product');
   const day = ago(24), lastTob = moves.filter(m => m.reason === 'count' && S.products.find(p => p.sku === m.sku)?.category === 'tobacco').map(m => m.at).sort().pop();
   if (!lastTob || lastTob < day) add('🟠', 'جرد الدخان', 'المفروض كل يوم مع آخر الشفت', [{ name: lastTob ? `آخر جرد ${dtm(lastTob)}` : 'لسا ما انعمل', info: '' }], 'stock');
-  add('🟠', 'فروقات جرد كبيرة (آخر 3 أيام)', 'عدّوها كمان مرة قبل ما تعتمدوها', countRows(moves, m => m.at > ago(72) && (boss() || byMe(m))).filter(c => !c.first && Math.abs(c.diff) >= 5).map(c => ({ sku: c.m.sku, name: c.name, info: `المفروض ${qtyFmt(c.was)}، انعدّ ${qtyFmt(c.m.counted)}` })), 'stock');
+  add('🟠', 'فروقات جرد كبيرة (آخر 3 أيام)', 'عدّوها كمان مرة قبل ما تعتمدوها', countRows(moves, m => m.at > ago(72) && (boss() || byMe(m))).filter((c, i, all) => !all.slice(i + 1).some(x => x.m.sku === c.m.sku)).filter(c => !c.first && Math.abs(c.diff) >= 5).map(c => ({ sku: c.m.sku, name: c.name, info: `المفروض ${qtyFmt(c.was)}، انعدّ ${qtyFmt(c.m.counted)}` })), 'stock');
   add('🔴', 'شفت مفتوح من زمان', 'سكّروه وعدّوا الدرج', shifts.filter(s => !s.closedAt && s.openedAt < ago(16) && seesShift(s)).map(s => ({ name: s.userName, info: dtm(s.openedAt) })), 'shifts');
   add('🟡', 'أسعار بدها تأكيد', 'افتح الصنف، شوف السعر، واكبس حفظ. أي حدا فيكم بيقدر', S.products.filter(p => p.status === 'review_variant_price' && p.price_fils != null).map(item(p => (p.price_fils != null ? fmt(p.price_fils) : ''))), 'product');
-  add('🟡', 'أصناف بدون باركود', 'امسحه من شاشة الصنف', stocked.filter(p => p.status !== 'supply' && p.category !== 'tobacco_loose' && !codesOf(p).length).sort(hot).map(item()), 'product');
   if (boss()) {
     add('🔴', 'سعر البيع أقل من الكلفة أو مثلها', 'راجع الكلفة أو السعر', goods.filter(p => !isHotDrink(p) && p.cost_fils > 0 && p.price_fils != null && p.price_fils <= p.cost_fils).map(item(p => `كلفة ${fmt(p.cost_fils)} · بيع ${fmt(p.price_fils)}`)), 'product');
     add('🔴', 'فرط: سعر السيجارتين أقل من الكلفة', 'كل بيعة سيجارتين من هالنوع خسارة. غيّر السعر من الصنف', goods.filter(p => isLoose(p) && p.pair_fils && p.cost_fils && p.pair_fils <= p.cost_fils * 2).map(item(p => `كلفة الثنتين ${fmt(p.cost_fils * 2)} · بيع ${fmt(p.pair_fils)}`)), 'product');
@@ -2613,16 +2681,71 @@ async function findTasks() {
   }
   return out;
 }
+// Looked up in the shop's own data on 2026-12-28: [entered again as, the item it is, a word of the first name]
+const TWINS = [['HF-0208', 'HF-0134', 'Dunhill'], ['HF-0159', 'HF-0064', 'Bubbly'], ['HF-0217', 'HF-0120', 'Dount'], ['HF-0230', 'HF-0097', 'ليز'], ['HF-0231', 'HF-0094', 'ليز'], ['HF-0201', 'HF-0024', 'العميد'], ['HF-0185', 'HF-0028', 'كرك'],
+  ['HF-0175', 'HF-0031', 'يانسون'], ['HF-0176', 'HF-0033', 'زنجبيل'], ['HF-0178', 'HF-0032', 'بابونج'], ['HF-0179', 'HF-0034', 'زنجبيل'], ['HF-0181', 'HF-0035', 'كمون'], ['HF-0184', 'HF-0183', 'نسكاف']];
+const LOST = [['HF-0102', '6251040000053', 'Cheezers'], ['HF-0104', '6253503863502', 'بوشار'], ['HF-0108', '6291003087202', 'ماجيستو'], ['HF-0119', '6253002404527', 'دونات']]; // typed 18-20 Dec, lost before barcodes were locked
+const EXTRA = [['HF-0047', '762571500012', 'Freeze'], ['HF-0045', '6281058102081', 'Code Red'], ['HF-0018', '000040733357', 'Kent'], ['HF-0050', '5053990101573', 'Pringles'], ['HF-0083', '6224001600173', 'Rollana'], ['HF-0092', '6281036008244', 'Doritos'], ['HF-0093', '6281036008220', 'Doritos'], ['HF-0193', '6253807040289', 'كيفا']];
+function linkPlan() {
+  const get = (sku, w) => { const p = S.products.find(x => x.sku === sku); return p && visible(p) && !p.apart && (!w || p.name.includes(w)) ? p : null; };
+  return { pairs: TWINS.map(([a, b, w]) => [get(a, w), get(b)]).filter(([a, b]) => a && b && a.price_fils != null && b.price_fils != null),
+    codes: LOST.map(([s, c, w]) => [get(s, w), c]).filter(([p, c]) => p && !p.barcode && !p.no_barcode && !byCode(c)),
+    extra: EXTRA.map(([s, c, w]) => [get(s, w), c]).filter(([p, c]) => p && !p.codes_ok && !byCode(c)) };
+}
+function linkCard(box, after) {
+  const { pairs, codes, extra } = linkPlan(), pick = new Map(), more = new Set(); if (!pairs.length && !codes.length && !extra.length) { box.innerHTML = ''; return; }
+  const about = p => [fmt(p.price_fils), codesOf(p).length ? 'عليه باركود' : 'بدون باركود', p.cost_fils != null && !isHotDrink(p) && `كلفة ${fmt(p.cost_fils)}`].filter(Boolean).join(' · ');
+  box.innerHTML = `<details class="item" open><summary>🔗 <b>معلومات لقيناها وجاهزة تنشبك</b> <span class="badge num">${pairs.length + codes.length + extra.length}</span></summary>
+    ${pairs.length ? '<p class="muted" style="font-size:.85rem">نفس الصنف مسجّل مرتين. بيضل واحد، وبيوصله الباركود والكلفة والعدد من الثاني. التسجيل القديم بيضل بالسجل. إذا واحد منهم مش صح، اختار "مختلفين".</p>' : ''}
+    ${pairs.map(([a, b], i) => `<div class="item" data-pair="${i}"><b>${esc(b.name)}</b> <span class="muted">(${about(b)})</span><br>+ ${esc(a.name)} <span class="muted">(${about(a)})</span>
+      <div class="seg" style="margin-top:6px">${[...new Set([a.price_fils, b.price_fils])].map(v => `<button type="button" data-v="${v}">${a.price_fils === b.price_fils ? 'نفس الصنف' : `نفس الصنف بـ ${fmt(v)}`}</button>`).join('')}<button type="button" data-v="no">مختلفين</button></div></div>`).join('')}
+    ${codes.map(([p, c]) => `<div class="item">${esc(p.name)}: بيرجع باركوده <b class="num">${c}</b></div>`).join('')}
+    ${extra.length ? `<p class="muted" style="font-size:.85rem">باركودات انكتبت من قبل ومش موجودة هلأ. إذا نفس الباركود اللي عالحبة، علّم عليه وبينضاف كباركود ثاني:</p>${extra.map(([p, c], i) => `<label class="item" style="display:flex;gap:8px;align-items:center"><input type="checkbox" data-x="${i}" style="width:auto"> <span>${esc(p.name)}: <b class="num">${c}</b></span></label>`).join('')}<button type="button" id="xno" style="width:100%">ولا واحد من الباقي، لا تسألني كمان</button>` : ''}
+    <button type="button" class="btn-primary btn-big" id="lnk" style="margin-top:8px;width:100%">اشبكهم</button></details>`;
+  const show = () => box.querySelectorAll('[data-pair]').forEach(d => d.querySelectorAll('[data-v]').forEach(b => b.setAttribute('aria-pressed', String(pick.get(+d.dataset.pair) === b.dataset.v))));
+  pairs.forEach(([a, b], i) => { if (a.price_fils === b.price_fils) pick.set(i, String(b.price_fils)); }); show(); // two prices: only the owner knows which one is right
+  box.onclick = async e => {
+    const v = e.target.closest('[data-v]'); if (v) { pick.set(+v.closest('[data-pair]').dataset.pair, v.dataset.v); show(); return; }
+    const x = e.target.closest('[data-x]'); if (x) { if (x.checked) more.add(+x.dataset.x); else more.delete(+x.dataset.x); return; }
+    if (e.target.closest('#xno')) { await db.putMany(extra.filter((_, i) => !more.has(i)).map(([p]) => ({ store: 'products', value: { ...S.products.find(y => y.sku === p.sku), codes_ok: true, updatedAt: nowISO() } }))); await reload(); linkCard(box, after); return; }
+    const btn = e.target.closest('#lnk'); if (!btn || btn.disabled) return;
+    const add = extra.filter((_, i) => more.has(i));
+    const go = pairs.map((p, i) => [...p, pick.get(i)]).filter(x => x[2]), wait = pairs.length - go.length, join = go.filter(x => x[2] !== 'no');
+    if (!go.length && !codes.length && !add.length) { toast('اختار أول شو بدك تشبك', true); return; }
+    if (!(await askPin('شبك المعلومات', `${join.length ? `${join.length} صنف مكرر بينضم للأصلي` : ''}${codes.length + add.length ? `${join.length ? '، و' : ''}${codes.length + add.length} باركود بيرجع` : ''}${wait ? `<br>${wait} بيستنوا لتختار سعرهم` : ''}`, 'اشبكهم'))) return;
+    btn.disabled = true; await reload();
+    const at = nowISO(), id = uuid(), moves = await db.all('stock_moves'), lv = await stockLevels(), ops = [], now = new Map(S.products.map(p => [p.sku, p]));
+    const who_ = { shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() }, mv = (sku, qty, from) => ops.push({ store: 'stock_moves', value: { id: `${id}-${from}-${sku}`, at, sku, qty: +qty.toFixed(3), kind: 'merged', refId: id, ...who_ } });
+    for (const [a0, b0, v] of go) {
+      const a = now.get(a0.sku), b = now.get(b0.sku); if (!a || !b || !visible(a) || !visible(b)) continue;
+      if (v === 'no') { ops.push({ store: 'products', value: { ...a, apart: true, updatedAt: at } }); continue; }
+      const mine = moves.filter(m => m.sku === a.sku), last = lastCount(moves.filter(m => m.sku === b.sku)), own = lastCount(mine), brew = isHotDrink(a) && recipeOf(a).mat;
+      // the last count of either one is the shelf as it was; only what moved after it joins
+      const qty = brew ? 0 : last && !(own && own.at > last.at) ? mine.filter(m => m.at > last.at && m.reason !== 'count').reduce((t, m) => t + m.qty, 0) : lv.get(a.sku)?.known ? stockOf(mine) : 0, all = stockOf(mine);
+      if (all) mv(a.sku, -all, 'a'); if (qty) mv(b.sku, qty, a.sku);
+      const next = { ...carry(a, b), price_fils: Number(v), updatedAt: at }; now.set(b.sku, next);
+      ops.push({ store: 'products', value: { ...a, status: 'inactive', merged_into: b.sku, updatedAt: at } }, { store: 'products', value: next }, logEvent('item_join', { sku: a.sku, name: a.name, into: b.sku, intoName: b.name, counted: +((lv.get(b.sku)?.qty || 0) + qty).toFixed(3) }));
+      if (next.price_fils !== b.price_fils) ops.push(logEvent('product_edit', { sku: b.sku, before: { name: b.name, price_fils: b.price_fils }, after: { name: b.name, price_fils: next.price_fils } }));
+    }
+    for (const [p0, c] of codes) { const p = now.get(p0.sku); if (p && !p.barcode && !byCode(c)) ops.push({ store: 'products', value: { ...p, barcode: c, updatedAt: at } }, logEvent('barcode_link', { sku: p.sku, barcode: c })); }
+    for (const [p0, c] of add) { const p = now.get(p0.sku); if (p && visible(p) && !byCode(c)) { const v = withCode(p, c); now.set(p.sku, v); ops.push({ store: 'products', value: { ...v, updatedAt: at } }, logEvent('barcode_link', { sku: p.sku, barcode: c, extra: true })); } }
+    try { await db.putMany(ops); } catch (err) { btn.disabled = false; toast(`ما انحفظ إشي. جرّب كمان مرة (${errText(err)})`, true); return; }
+    await reload(); if (S.screen === 'pos') renderGrid(); toast('انشبكت المعلومات'); after();
+  };
+}
 async function adminTasks(body) {
   body.innerHTML = '<p class="muted">عم نفحص…</p>';
+  await linkExpenses().catch(() => {});
   const tasks = await findTasks(); S.tasks = tasks.length; renderStrip();
-  body.innerHTML = `<p class="muted">اللي ناقص أو شكله غلط. المهمة بتختفي لحالها لما تتصلّح. 🔴 مهم، 🟠 ناقص، 🟡 للتأكيد.</p>
+  body.innerHTML = `<div id="tlink"></div><p class="muted">اللي ناقص أو شكله غلط. المهمة بتختفي لحالها لما تتصلّح. 🔴 مهم، 🟠 ناقص، 🟡 للتأكيد.</p>
     <div class="list">${tasks.map((t, i) => `<details class="item" data-task="${i}"><summary>${t.icon} <b>${t.title}</b> <span class="badge num">${t.rows.length}</span></summary>
       <p class="muted" style="font-size:.85rem">${t.how}</p>${t.rows.slice(0, 150).map((r, j) => `<button type="button" class="btn-ghost row" data-r="${j}" style="width:100%;text-align:start"><span>${esc(r.name)}</span><span class="num muted" style="flex:none">${esc(r.info)}</span></button>`).join('')}</details>`).join('') || '<p class="alert" style="border-color:var(--good)">✅ كل شي مزبوط، ما في إشي ناقص.</p>'}</div>`;
-  body.querySelector('.list').addEventListener('click', e => {
+  if (boss()) linkCard(body.querySelector('#tlink'), () => adminTasks(body));
+  body.lastElementChild.addEventListener('click', e => {
     const b = e.target.closest('[data-r]'); if (!b) return;
     const t = tasks[+b.closest('[data-task]').dataset.task], r = t.rows[+b.dataset.r], again = () => adminTasks(body);
-    if (t.go === 'product') editProduct(S.products.find(p => p.sku === r.sku), again);
+    if (r.count) openAdmin('stock', r.name);
+    else if (t.go === 'product') editProduct(S.products.find(p => p.sku === r.sku), again);
     else if (t.go === 'shift') shiftDetail(r.shift, again);
     else if (t.go) openAdmin(t.go, t.go === 'stock' && r.sku ? r.name : undefined);
   });
@@ -2635,7 +2758,7 @@ function renderStrip() {
 let boardTimer = null;
 function refreshBoard() { // after every change; waits a moment so selling is never slowed down
   clearTimeout(boardTimer);
-  boardTimer = setTimeout(async () => { if (S.screen !== 'pos') return; try { S.tasks = (await findTasks()).length; renderStrip(); } catch { /* next time */ } }, 1200);
+  boardTimer = setTimeout(async () => { if (S.screen !== 'pos') return; try { await linkExpenses(); await realCupCost(); S.tasks = (await findTasks()).length; renderStrip(); } catch { /* next time */ } }, 1200);
 }
 
 /* ---------- where the business stands: what it owns now against the money put in ---------- */
@@ -2698,11 +2821,12 @@ async function exportCount(counts) {
   if (IS_IOS && navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === 'AbortError') return; } }
   download(name, blob, type); toast('نزل ملف الجرد');
 }
-const canCount = p => !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !(isHotDrink(p) && (/قهوة|^كاسة/.test(p.name) || recipeOf(p).mat));
+const isService = p => /^\s*حوال[ةه]/.test(p?.name || '');
+const canCount = p => !isService(p) && !['inactive', 'inactive_planned'].includes(p.status) && !p.price_presets && !(isHotDrink(p) && (/قهوة|^كاسة/.test(p.name) || recipeOf(p).mat));
 // The filled sheet → what it would change. Nothing is written here.
 async function planBaseline(d) {
   await reload();
-  const errors = [], notes = [], items = [], fresh = [], seen = new Set(), codes = new Map(S.products.flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
+  const errors = [], notes = [], items = [], fresh = [], seen = new Set(), codes = new Map(S.products.filter(p => !p.merged_into).flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
   const secs = new Map([...pickCats().map(c => [norm(c.name), c.id]), [norm('مواد للقهوة'), 'supply']]);
   const money = (v, cost) => (v == null ? undefined : typeof v === 'number' ? (v >= 0 ? Math.round(v * 1000) : null) : cost ? parseCost(v) : parseJOD(v));
   for (const g of d.rows) {
@@ -2812,6 +2936,7 @@ function countSections(list = S.products.filter(canCount)) {
 
 /* ---------- who did what (change log) ---------- */
 const EVENT_NAME = {
+  linked: '🔗 مصروف انضاف للمخزون',
   draft_clear: '🗑️ مسح إدخال قبل الحفظ', baseline: '📌 نقطة بداية للجرد',
   pack_open: '🚬 فتح باكيت للفرط', pack_unopen: 'إلغاء فتح باكيت', shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', expense_void: 'إلغاء مصروف', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
@@ -2827,6 +2952,7 @@ function eventText(e) {
     case 'product_edit': case 'product_add': return `${nm(d.sku)}${d.from === 'stock_count' ? ' (من الجرد)' : ''}: ${[ch(d.before, d.after, 'barcode') && 'باركود ' + ch(d.before, d.after, 'barcode'), ch(d.before, d.after, 'price_fils', money) && 'سعر ' + ch(d.before, d.after, 'price_fils', money), ch(d.before, d.after, 'cost_fils', money) && 'تكلفة ' + ch(d.before, d.after, 'cost_fils', money)].filter(Boolean).join('، ') || (d.after ? `سعر ${money(d.after.price_fils)}${d.after.barcode ? '، باركود ' + esc(d.after.barcode) : ''}` : '')}`;
     case 'barcode_link': return `${nm(d.sku)}: ${esc(d.barcode)}${d.extra ? ' (باركود ثاني)' : ''}${d.previous ? ` (كان ${esc(d.previous)})` : ''}`;
     case 'item_join': return `${esc(d.name)} ← ${esc(d.intoName)} (العدد ${qtyFmt(d.counted)})`;
+    case 'linked': return (d.items || []).map(esc).join('، ');
     case 'draft_clear': return `${esc(d.what)}: ${(d.items || []).map(esc).join('، ')}`;
     case 'baseline': return `${d.counted} صنف · ${qtyFmt(d.units)} وحدة · بالكلفة ${fmt(d.costFils)} · العدّ ${dtm(d.at)}`;
     case 'stock_count': return (d.items || []).map(i => `${nm(i.sku)} = ${qtyFmt(i.counted)}`).join('، ');
@@ -3103,6 +3229,8 @@ function editProduct(p, after) {
       <label>${p?.barcode ? 'الباركود (محفوظ. الكاميرا بتزيد باركود ثاني)' : 'الباركود (امسحه وهو بهذا الحقل)'}</label>
       <div class="row"><input name="barcode" ${p?.barcode ? 'readonly' : 'data-scan-target'} class="num" value="${esc(p?.barcode)}" autocomplete="off">${p?.barcode ? '<button type="button" id="chg" style="flex:none">🔒 تغيير</button>' : ''}<button type="button" id="cam" style="flex:none">📷</button></div>
       <div id="more"></div>
+      <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="nobc" ${p?.no_barcode ? 'checked' : ''} style="width:auto"> ما إله باركود</label>
+      ${p && boss() ? '<button type="button" id="twin" style="width:100%">🔗 هاد نفس صنف ثاني مسجّل</button>' : ''}
       <label>الحالة</label><select name="status">
         ${['confirmed', 'inactive'].concat(p && !['confirmed', 'review_variant_price', 'inactive'].includes(p.status) ? [p.status] : [])
           .map(s => `<option value="${s}" ${(p?.status ?? 'confirmed') === s ? 'selected' : ''}>${STATUS_NAME[s] ?? s}</option>`).join('')}</select>
@@ -3111,6 +3239,7 @@ function editProduct(p, after) {
     </form>`, (m, b0) => {
     const form = m.querySelector('#pf');
     form.barcode.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    m.querySelector('#twin')?.addEventListener('click', async () => { const b = await pickProduct(`${p.name}: أي صنف هو؟`); if (b && b.sku !== p.sku && await joinItems(p.sku, b.sku)) { closeModal(b0); after?.(); if (S.screen === 'pos') renderGrid(); } });
     let more = [...(p?.more_barcodes || [])], unlocked = false;
     const fixed = c => !unlocked && codesOf(p || {}).includes(c);
     const drawMore = () => { m.querySelector('#more').innerHTML = more.length ? `<p class="muted" style="font-size:.85rem">باركودات ثانية لنفس الصنف:</p><div class="chips">${more.map((c, i) => `${fixed(c) ? `<span class="chip">🔒 <span class="num">${esc(c)}</span></span>` : `<button type="button" class="chip" data-un="${i}"><span class="num">${esc(c)}</span> ✕</button>`}`).join('')}</div>` : ''; };
@@ -3148,12 +3277,12 @@ function editProduct(p, after) {
       btn.disabled = true;
       try {
         const category = form.category.value, sku = p?.sku ?? nextSku();
-        const typed = { name, category, department: DEPT_OF(category), price_fils: price, cost_fils: cost, barcode, more_barcodes: more.length ? more : undefined, status: form.elements.status.value, by_weight: form.byw.checked || undefined, ...(pair !== undefined ? { pair_fils: pair } : {}) };
+        const typed = { name, category, department: DEPT_OF(category), price_fils: price, cost_fils: cost, barcode, more_barcodes: more.length ? more : undefined, status: form.elements.status.value, by_weight: form.byw.checked || undefined, no_barcode: form.nobc.checked || undefined, ...(pair !== undefined ? { pair_fils: pair } : {}) };
         // Only what was changed here is written over the newest copy, so a price typed on another phone meanwhile stays.
         const now = p ? (await db.get('products', p.sku)) || p : { units_per_pack: null, parent_sku: null, sku }, updated = { ...now };
         for (const k in typed) if (!p || JSON.stringify(typed[k] ?? null) !== JSON.stringify(p[k] ?? null)) updated[k] = typed[k];
         updated.updatedAt = nowISO();
-        await db.putMany([{ store: 'products', value: gone.length ? { ...updated, codeChange: true } : updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, barcode: now.barcode, more: now.more_barcodes, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, barcode: updated.barcode, more: updated.more_barcodes, status: updated.status } })]);
+        await db.putMany([{ store: 'products', value: gone.length ? { ...updated, codeChange: true } : updated }, logEvent(isNew ? 'product_add' : 'product_edit', { sku, before: p ? { name: now.name, price_fils: now.price_fils, cost_fils: now.cost_fils ?? null, barcode: now.barcode, more: now.more_barcodes, status: now.status } : null, after: { name: updated.name, price_fils: updated.price_fils, cost_fils: updated.cost_fils ?? null, barcode: updated.barcode, more: updated.more_barcodes, status: updated.status } })]);
       } catch (e) { btn.disabled = false; return say(`ما انحفظ. اكبس حفظ كمان مرة (${errText(e)})`); }
       await reload();
       closeModal(back); after?.(); if (S.screen === 'pos') renderGrid();
