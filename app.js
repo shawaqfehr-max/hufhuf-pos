@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 35; // same number as VERSION in sw.js
+const APP_V = 36; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 const kept = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -277,6 +277,10 @@ async function reload() {
   const saved = await db.all('products'), have = new Set(saved.map(p => p.sku));
   // New items of a purchase that is still open stay in the list when another phone's changes arrive.
   S.products = [...saved, ...S.unsaved.filter(p => !have.has(p.sku))].sort((a, b) => a.sku.localeCompare(b.sku));
+  if (S.products.some(p => p.status === 'review_variant_price' && p.price_fils != null)) {
+    const ok = new Set((await db.all('events')).filter(e => e.type === 'product_edit' && e.data && (!e.data.from || (e.data.after?.price_fils ?? null) !== (e.data.before?.price_fils ?? null))).map(e => e.data.sku));
+    for (const p of S.products) if (p.status === 'review_variant_price' && p.price_fils != null && ok.has(p.sku)) p.status = 'confirmed';
+  }
   S.users = await db.all('users');
   S.customers = (await db.all('customers')).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
   S.shift = (await db.all('shifts')).find(s => !s.closedAt) || null;
@@ -2207,14 +2211,14 @@ function adminStock(body, focus, match = false) {
         if (e.more?.length) { if (!e.more.every(claim)) continue; for (const c of e.more) if (!hasCode(next, c)) next.more_barcodes = [...(next.more_barcodes || []), c]; }
         if (e.price !== undefined && p.status !== 'supply') {
           const v = e.price.trim();
-          if (v) { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: سعر البيع "${v}" مش رقم صحيح، مثلاً 0.350`); continue; } next.price_fils = f; }
+          if (v) { const f = parseJOD(v); if (f === null) { bad.push(`${p.name}: سعر البيع "${v}" مش رقم صحيح، مثلاً 0.350`); continue; } next.price_fils = f; if (next.status === 'review_variant_price') next.status = 'confirmed'; }
         }
         if (e.cost !== undefined && (boss() || p.cost_fils == null)) {
           const v = e.cost.trim();
           if (v) { const f = parseCost(v); if (f === null) { bad.push(`${p.name}: التكلفة "${v}" مش صحيحة، مثلاً 0.200 أو 4.800/24`); continue; } next.cost_fils = f; }
         }
         const same = k => JSON.stringify(next[k] ?? null) === JSON.stringify(p[k] ?? null);
-        if (!['barcode', 'more_barcodes', 'price_fils', 'cost_fils'].every(same)) {
+        if (!['barcode', 'more_barcodes', 'price_fils', 'cost_fils', 'status'].every(same)) {
           next.updatedAt = at; ops.push({ store: 'products', value: next }); changed++;
           ops.push(logEvent('product_edit', { sku, from: 'stock_count', before: { barcode: p.barcode, more: p.more_barcodes, price_fils: p.price_fils, cost_fils: p.cost_fils ?? null }, after: { barcode: next.barcode, more: next.more_barcodes, price_fils: next.price_fils, cost_fils: next.cost_fils ?? null } }));
         }
@@ -2598,7 +2602,7 @@ async function findTasks() {
   if (!lastTob || lastTob < day) add('🟠', 'جرد الدخان', 'المفروض كل يوم مع آخر الشفت', [{ name: lastTob ? `آخر جرد ${dtm(lastTob)}` : 'لسا ما انعمل', info: '' }], 'stock');
   add('🟠', 'فروقات جرد كبيرة (آخر 3 أيام)', 'عدّوها كمان مرة قبل ما تعتمدوها', countRows(moves, m => m.at > ago(72) && (boss() || byMe(m))).filter(c => !c.first && Math.abs(c.diff) >= 5).map(c => ({ sku: c.m.sku, name: c.name, info: `المفروض ${qtyFmt(c.was)}، انعدّ ${qtyFmt(c.m.counted)}` })), 'stock');
   add('🔴', 'شفت مفتوح من زمان', 'سكّروه وعدّوا الدرج', shifts.filter(s => !s.closedAt && s.openedAt < ago(16) && seesShift(s)).map(s => ({ name: s.userName, info: dtm(s.openedAt) })), 'shifts');
-  add('🟡', 'أسعار بدها تأكيد', 'افتح الصنف، تأكد من السعر، وخلي الحالة "مؤكد"', S.products.filter(p => p.status === 'review_variant_price').map(item(p => (p.price_fils != null ? fmt(p.price_fils) : ''))), 'product');
+  add('🟡', 'أسعار بدها تأكيد', 'افتح الصنف، شوف السعر، واكبس حفظ. أي حدا فيكم بيقدر', S.products.filter(p => p.status === 'review_variant_price' && p.price_fils != null).map(item(p => (p.price_fils != null ? fmt(p.price_fils) : ''))), 'product');
   add('🟡', 'أصناف بدون باركود', 'امسحه من شاشة الصنف', stocked.filter(p => p.status !== 'supply' && p.category !== 'tobacco_loose' && !codesOf(p).length).sort(hot).map(item()), 'product');
   if (boss()) {
     add('🔴', 'سعر البيع أقل من الكلفة أو مثلها', 'راجع الكلفة أو السعر', goods.filter(p => !isHotDrink(p) && p.cost_fils > 0 && p.price_fils != null && p.price_fils <= p.cost_fils).map(item(p => `كلفة ${fmt(p.cost_fils)} · بيع ${fmt(p.price_fils)}`)), 'product');
@@ -3100,7 +3104,7 @@ function editProduct(p, after) {
       <div class="row"><input name="barcode" ${p?.barcode ? 'readonly' : 'data-scan-target'} class="num" value="${esc(p?.barcode)}" autocomplete="off">${p?.barcode ? '<button type="button" id="chg" style="flex:none">🔒 تغيير</button>' : ''}<button type="button" id="cam" style="flex:none">📷</button></div>
       <div id="more"></div>
       <label>الحالة</label><select name="status">
-        ${['confirmed', 'review_variant_price', 'inactive'].concat(p && !['confirmed', 'review_variant_price', 'inactive'].includes(p.status) ? [p.status] : [])
+        ${['confirmed', 'inactive'].concat(p && !['confirmed', 'review_variant_price', 'inactive'].includes(p.status) ? [p.status] : [])
           .map(s => `<option value="${s}" ${(p?.status ?? 'confirmed') === s ? 'selected' : ''}>${STATUS_NAME[s] ?? s}</option>`).join('')}</select>
       <p class="warn" hidden></p>
       <button class="btn-primary btn-big" style="margin-top:12px">حفظ</button>
