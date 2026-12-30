@@ -73,7 +73,8 @@ h1, h2, h3 { margin: 0 0 8px; }
 .tabs { display: flex; gap: 6px; padding: 0 10px 8px; overflow-x: auto; scrollbar-width: none; }
 .tabs button { flex: none; min-height: 40px; border-radius: 999px; }
 .tabs button[aria-pressed="true"] { background: var(--bean); color: #fff; border-color: var(--bean); }
-.grid { flex: 1; overflow-y: auto; padding: 0 10px 140px; display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; align-content: start; }
+.grid { flex: 1; overflow-y: auto; padding: 0 10px 140px; display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; align-content: start; grid-auto-rows: max-content; } /* a long name makes its card taller, the price never spills out */
+.ptable input, .ptable select { font-size: 16px; } /* smaller makes the iPhone zoom in */
 .prod { min-height: 84px; height: auto; gap: 6px; display: flex; flex-direction: column; justify-content: space-between; align-items: stretch; text-align: start; padding: 10px; background: var(--paper); }
 .prod .name { font-weight: 600; line-height: 1.25; }
 .prod .price { color: var(--bean-2); font-weight: 700; }

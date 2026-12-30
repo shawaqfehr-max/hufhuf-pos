@@ -1,7 +1,7 @@
 // Keeps the app working with no internet: the app files are cached on first visit.
 // Bump VERSION whenever any app file changes so phones pick up the update.
-const VERSION = 'hufhuf-v39';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'db.js', 'seed.js', 'manifest.webmanifest', 'icon.svg', 'sync.js', 'search.js', 'xlsx.js', 'vendor/zxing.min.js'];
+const VERSION = 'hufhuf-v40';
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'db.js', 'seed.js', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-512.png', 'sync.js', 'search.js', 'xlsx.js', 'vendor/zxing.min.js'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
