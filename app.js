@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 43; // same number as VERSION in sw.js
+const APP_V = 44; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 // A field comes back only while what was saved under it has not changed since, so an old draft never covers a newer price.
@@ -1230,15 +1230,37 @@ function sendReceipt(sale) {
   });
 }
 
+// What was left of each item right after each sale: "sale id|item" → number, or null when the item was never counted.
+function leftAfter(moves) {
+  const by = new Map(), out = new Map(); for (const m of moves) { if (by.has(m.sku)) by.get(m.sku).push(m); else by.set(m.sku, [m]); }
+  for (const [sku, ms] of by) {
+    let left = 0, known = false; const count = m => m.reason === 'count' && m.counted != null;
+    for (const m of ms.sort((a, b) => a.at.localeCompare(b.at) || count(a) - count(b) || a.id.localeCompare(b.id))) {
+      if (count(m)) { left = m.counted; known = true; } else left += m.qty;
+      if ((m.kind === 'purchase' && m.qty) || (m.kind === 'opened' && m.qty > 0)) known = true;
+      if (m.refId && ['sale', 'gift', 'use'].includes(m.reason)) out.set(`${m.refId}|${sku}`, known ? +left.toFixed(3) : null);
+    }
+  }
+  return out;
+}
+function leftTxt(sale, l, map) {
+  if (sale.legacy || isService(l)) return '';
+  const at = sku => map.get(`${sale.id}|${sku}`), n = v => `<b class="num ${v < 0 ? 'down' : ''}" dir="ltr">${qtyFmt(v)}</b>`, own = at(l.sku), parts = [];
+  if (own != null) parts.push(n(own));
+  for (const u of l.uses || []) { const v = at(u.sku), p = S.products.find(x => x.sku === u.sku); if (v != null) parts.push(`${esc(p?.name ?? u.sku)} ${n(near(p, v))}`); }
+  return ` <span class="muted">(${parts.length ? `باقي ${parts.join('، ')}` : 'ما انعدّ'})</span>`;
+}
 function showDone(sale) {
   const back = openModal(`
     <h2>${sale.kind === 'gift' ? 'انسجلت الهدية' : 'تم البيع'} ✓ ${closeBtn}</h2>
     ${sale.kind === 'sale' ? `<div class="big-num num">${fmt(sale.totalFils)}</div>` : ''}
     ${sale.changeFils ? `<div class="change">الباقي للزبون: <b class="num">${fmt(sale.changeFils)}</b></div>` : ''}
+    <div id="left" style="text-align:center">${sale.lines.map(l => `<div>${qtyFmt(l.qty)}× ${esc(l.name)}</div>`).join('')}</div>
     <div class="row" style="margin-top:12px">
       ${sale.kind === 'sale' ? '<button id="wa">وصل واتساب</button>' : ''}
       <button class="btn-primary" data-close>بيع جديد</button>
-    </div>`, m => { const wa = m.querySelector('#wa'); if (wa) wa.onclick = () => sendReceipt(sale); });
+    </div>`, m => { const wa = m.querySelector('#wa'); if (wa) wa.onclick = () => sendReceipt(sale);
+    db.all('stock_moves').then(mv => { const map = leftAfter(mv); m.querySelector('#left').innerHTML = sale.lines.map(l => `<div>${qtyFmt(l.qty)}× ${esc(l.name)}${leftTxt(sale, l, map)}</div>`).join(''); }).catch(() => {}); });
   return back;
 }
 
@@ -1498,7 +1520,8 @@ async function editShiftCounts(id, after) {
 
 /* ---------- sales list + void ---------- */
 async function openSales() {
-  let [sales, voids] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id)]);
+  let [sales, voids, moves] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id), db.all('stock_moves')]);
+  const left = leftAfter(moves);
   const voided = new Map(voids.map(v => [v.saleId, v]));
   if (!seesShift(S.shift)) sales = sales.filter(byMe); // helping in someone else's shift: own invoices only
   sales.sort((a, b) => b.at.localeCompare(a.at));
@@ -1507,7 +1530,7 @@ async function openSales() {
       const v = voided.get(s.id);
       return `<div class="item ${v ? 'void' : ''}">
         <div class="row"><b>#${s.no}</b><span class="muted">${tm(s.at)}</span><span>${METHOD_NAME[s.method]}${s.customerName ? ` · ${esc(s.customerName)}` : ''}</span><b class="num" style="text-align:end">${fmt(s.totalFils)}</b></div>
-        <div class="muted" style="font-size:.85rem">${s.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · <b>${esc(s.userName)}</b>${editedTag(s)}</div>
+        <div class="muted" style="font-size:.85rem">${s.lines.map(l => `${l.qty}× ${esc(l.name)}${v ? '' : leftTxt(s, l, left)}`).join('، ')} · <b>${esc(s.userName)}</b>${editedTag(s)}</div>
         ${v ? `<div class="warn" style="text-decoration:none">ملغاة: ${esc(v.reason)} (${esc(v.userName)})</div>` : `<div class="row" style="margin-top:6px">
           ${s.kind === 'sale' ? `<button data-wa="${s.id}">وصل واتساب</button>` : ''}
           <button data-edit="${s.id}">✏️ تعديل</button><button class="btn-bad" data-void="${s.id}">إلغاء</button></div>`}
@@ -1786,6 +1809,14 @@ const feeOf = r => r.fils + r.cliqFils;
 const DIR_NAME = { out: 'حوّلنا كليك وأخذنا كاش', in: 'وصلنا كليك وعطينا كاش' };
 const signed = v => `<b class="num ${tone(v)}" dir="ltr">${v > 0 ? '+' : v < 0 ? '-' : ''}${fmt(Math.abs(v))}</b>`;
 const transferTxt = r => `الدرج ${signed(r.fils)} · كليك ${signed(r.cliqFils)} · ربح ${signed(feeOf(r))}`;
+// The shop's own fee list: the items named "حوالة 30-50", "حوالة أقل من 20"... at their prices. Only fills the box in; it can be changed.
+function feeFor(fils) {
+  let best = null;
+  for (const p of S.products) { if (!isService(p) || p.status === 'inactive' || p.merged_into || !(p.price_fils > 0)) continue;
+    const top = (p.name.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).match(/\d+/g) || []).pop() * 1000; if (!top) continue;
+    if ((/[أا]قل/.test(p.name) ? fils < top : fils <= top) && (!best || top < best.top)) best = { top, fee: p.price_fils }; }
+  return best?.fee ?? 0;
+}
 async function openTransfer(after, id) {
   const r = id ? await db.get('collections', id) : null, mark = JSON.stringify(r);
   if (id ? !r || r.voidedAt : !(await needShift())) return;
@@ -1808,9 +1839,10 @@ async function openTransfer(after, id) {
       const v = read(); m.querySelector('#tsum').innerHTML = v ? transferTxt(v) : 'اكتب المبلغين، والفرق بينهم ربحنا';
       sure = false; warn.hidden = true;
     };
-    m.querySelector('#tdir').addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) { dir = b.dataset.d; draw(); } });
+    m.querySelector('#tdir').addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) { dir = b.dataset.d; fill(); draw(); } });
     f.elements.cash.addEventListener('input', () => { typed = f.elements.cash.value.trim() !== ''; });
-    f.elements.cliq.addEventListener('input', () => { if (!typed) f.elements.cash.value = f.elements.cliq.value; });
+    const fill = () => { const q = parseJOD(f.elements.cliq.value); if (!typed) f.elements.cash.value = q > 0 ? fmt(Math.max(0, dir === 'out' ? q + feeFor(q) : q - feeFor(q))) : ''; };
+    f.elements.cliq.addEventListener('input', fill);
     f.addEventListener('input', draw); draw();
     f.addEventListener('submit', async e => {
       e.preventDefault(); const btn = f.querySelector('.btn-primary'); if (btn.disabled) return;
@@ -3010,7 +3042,7 @@ async function shiftDetail(id, after) {
   const [sales, voids, cols, buys, exps, moves] = await Promise.all([db.byIndex('sales', 'shiftId', id), db.byIndex('voids', 'shiftId', id), db.byIndex('collections', 'shiftId', id),
     db.byIndex('purchases', 'shiftId', id), db.byIndex('expenses', 'shiftId', id), db.all('stock_moves')]);
   const packs = await openedPacks(id), can = boss() || !s.closedAt;
-  const t = await shiftTotals(s), dead = new Map(voids.map(v => [v.saleId, v])), end = s.closedAt || nowISO();
+  const left = leftAfter(moves), t = await shiftTotals(s), dead = new Map(voids.map(v => [v.saleId, v])), end = s.closedAt || nowISO();
   const counts = countRows(moves, m => (m.shiftId ? m.shiftId === id : m.at >= s.openedAt && m.at <= end));
   const real = counts.filter(c => !c.first && c.diff), miss = real.filter(c => c.diff < 0), missVal = -miss.reduce((a, c) => a + c.value, 0);
   const money = (r, name, v) => `<div class="item ${r.voidedAt ? 'void' : ''}"><div class="row"><b>${esc(name)}</b><span class="num" style="text-align:end">${fmt(v)}</span></div>
@@ -3030,7 +3062,7 @@ async function shiftDetail(id, after) {
     ${s.settled ? `<p class="alert" style="border-color:var(--good)">✅ تحاسب: ${dtm(s.settled.at)} · ${esc(s.settled.by)}${s.settled.note ? ` · ${esc(s.settled.note)}` : ''}</p>` : boss() && s.closedAt ? '<button class="btn-big" id="settle">✅ تمت المحاسبة على هالشفت</button>' : ''}
     <details><summary><b>📊 ملخص المبيعات</b> <span class="num">${fmt(t.total)}</span></summary>${totalsHTML(s, t)}</details>
     ${box('🧾 فواتير البيع', sales.length, sales.sort((a, b) => b.at.localeCompare(a.at)).map(x => `<div class="item ${dead.has(x.id) ? 'void' : ''}"><div class="row"><b>#${x.no}</b><span class="muted">${tm(x.at)} · ${METHOD_NAME[x.method]}${x.customerName ? ' · ' + esc(x.customerName) : ''}</span><b class="num" style="text-align:end">${fmt(x.totalFils)}</b></div>
-      <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · ${esc(x.userName)}${editedTag(x)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : !can || x.legacy ? '' : `<button data-edsale="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join(''))}
+      <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}${dead.has(x.id) ? '' : leftTxt(x, l, left)}`).join('، ')} · ${esc(x.userName)}${editedTag(x)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : !can || x.legacy ? '' : `<button data-edsale="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join(''))}
     ${box('🛒 المشتريات', buys.length, buys.map(r => money(r, r.supplier || 'مشتريات', r.totalFils)).join(''))}
     ${box('💸 المصاريف', exps.length, exps.map(r => money(r, r.kindName, r.amountFils)).join(''))}
     ${trs.length ? box('💱 الحوالات', trs.length, trs.map(x => `<div class="item"><b>${esc(x.customerName)}</b><div style="font-size:.9rem">${x.voidedAt ? `<span class="warn">ملغية (${esc(x.voidedByName)})</span>` : transferTxt(x)}</div><div class="muted" style="font-size:.8rem">${dtm(x.at)} · ${esc(x.userName)}${x.note ? ' · ' + esc(x.note) : ''}${editedTag(x)}</div>${!can || x.voidedAt ? '' : `<button data-edtr="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join('')) : ''}
@@ -3350,7 +3382,11 @@ async function showBaseline(d, { errors, notes, items, fresh }, hash, after) {
       btn.disabled = true;
       try {
         await reload(); const at = new Date(t).toISOString(), now = nowISO(), moves = await db.all('stock_moves'), id = uuid(), ops = [], used = S.products.map(p => p.sku); let units = 0, newer = 0;
-        const count = (sku, n) => { const mine = moves.filter(v => v.sku === sku); if ((lastCount(mine)?.at || '') > at) newer++; units += n; ops.push({ store: 'stock_moves', value: { id: `${id}-${sku}`, at, sku, qty: +(n - stockOf(mine.filter(v => v.at <= at))).toFixed(3), reason: 'count', counted: n, base: id, shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() } }); };
+        const count = (sku, n) => { const mine = moves.filter(v => v.sku === sku); if ((lastCount(mine)?.at || '') > at) newer++; units += n; ops.push({ store: 'stock_moves', value: { id: `${id}-${sku}`, at, sku, qty: +(n - stockOf(mine.filter(v => v.at <= at))).toFixed(3), reason: 'count', counted: n, base: id, shiftId: S.shift?.id ?? null, userId: S.user.id, userName: who() } });
+          for (const j of mine.filter(v => v.kind === 'merged' && v.at > at)) {
+            const other = S.products.filter(p => p.merged_into === sku).map(p => p.sku), since = moves.filter(v => other.includes(v.sku) && v.kind !== 'merged' && v.reason !== 'count' && v.at > at && v.at <= j.at).reduce((a, v) => a + v.qty, 0), fix = +(since - j.qty).toFixed(3);
+            if (fix) ops.push({ store: 'stock_moves', value: { id: `${id}-${sku}-${j.id}`, at: j.at, sku, qty: fix, kind: 'merged', refId: id, userId: S.user.id, userName: who() } });
+          } };
         for (const x of items) {
           if (Object.keys(x.next).length || x.add.length) {
             const cur = S.products.find(p => p.sku === x.p.sku); let v = { ...cur, ...x.next }; for (const c of x.add) v = withCode(v, c); v.updatedAt = now;
