@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 41; // same number as VERSION in sw.js
+const APP_V = 42; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 // A field comes back only while what was saved under it has not changed since, so an old draft never covers a newer price.
@@ -513,6 +513,7 @@ async function openShiftModal(take = false) {
         if (f === null) return say('اكتب المبلغ بالدينار، مثلاً 20 أو 15.500');
         btn.disabled = true;
         const ops = [], cur = old && (await db.get('shifts', old.id) || old), t = old && await shiftTotals(cur);
+        if (cur?.closedAt) { btn.disabled = false; return say('هالشفت انسكر من جهاز ثاني. سكّر الشاشة وافتح شفت جديد'); }
         if (S.user.askName) S.person = person;
         if (old) {
           const closed = { ...cur, closedAt: nowISO(), closedById: S.user.id, closedByName: who(), countedFils: f, expectedFils: t.expectedCash, diffFils: f - t.expectedCash, note: `استلم الشفت ${who()}`, totals: t };
@@ -1256,11 +1257,19 @@ function shiftNextCount(moves, sku, at, d, now) {
 }
 const editedTag = r => r.edits?.length ? ` <span class="badge">✏️ عدّلها ${esc(r.edits[r.edits.length - 1].by)}</span>` : '';
 
+// While a shift is open its people may correct it. Once it is closed (or for a record of no shift) only the owner can.
+async function mayEdit(r) {
+  if (boss()) return true;
+  const s = r?.shiftId && await db.get('shifts', r.shiftId); return Boolean(s && !s.closedAt);
+}
+const CLOSED_TXT = '🔒 الشفت مسكّر، والتعديل عليه للمالك بس';
 async function voidSale(id, done) {
   const sale = await db.get('sales', id);
+  if (!(await mayEdit(sale))) { toast(CLOSED_TXT, true); return; }
   const reason = await promptModal({ title: `إلغاء الفاتورة #${sale.no}`, label: 'ليش بدك تلغيها؟', okText: 'إلغاء الفاتورة' });
   if (!reason || !(await askPin(`إلغاء الفاتورة #${sale.no}`, `المجموع <b class="num">${fmt(sale.totalFils)}</b>. السبب: ${esc(reason)}`, 'إلغاء الفاتورة'))) return;
   const now = await db.get('sales', id); // it may have been changed from another phone meanwhile
+  if (!(await mayEdit(now))) { toast(CLOSED_TXT, true); return; }
   if ((await db.byIndex('voids', 'shiftId', now.shiftId)).some(x => x.saleId === id)) { toast('هالفاتورة ملغية من قبل', true); done(); return; }
   const v = { id: uuid(), saleId: id, shiftId: now.shiftId, at: nowISO(), userId: S.user.id, userName: who(), reason };
   const writes = [{ store: 'voids', value: v }, logEvent('void', { saleId: id, no: now.no, totalFils: now.totalFils, reason }), ...await closedOps(now.shiftId, { voids: [v] })];
@@ -1277,6 +1286,7 @@ async function voidSale(id, done) {
 // type: 'sale' or 'buy'. after(): runs when it was saved or cancelled.
 async function editInvoice(type, id, after) {
   const sale = type === 'sale', store = sale ? 'sales' : 'purchases', r = await db.get(store, id); if (!r) return;
+  if (!(await mayEdit(r))) { toast(CLOSED_TXT, true); return; }
   if (r.legacy) { toast('هاي من أرقام الأيام الأولى، ما إلها أصناف بالمخزون', true); return; }
   if (r.voidedAt || (sale && (await db.byIndex('voids', 'shiftId', r.shiftId)).some(v => v.saleId === id))) { toast('هاي ملغية، ما بتتعدّل', true); return; }
   const gift = r.kind === 'gift', mark = JSON.stringify(r), item = sku => S.products.find(p => p.sku === sku);
@@ -1379,6 +1389,7 @@ async function editInvoice(type, id, after) {
       btn.disabled = true;
       try {
         if (!(await askPin('حفظ التعديلات', `${diff.map(esc).join('<br>')}<br>المجموع: <b class="num">${fmt(r.totalFils)}</b> ← <b class="num">${fmt(total)}</b>`, 'احفظ'))) return;
+        if (!(await mayEdit(r))) { say(CLOSED_TXT); return; }
         if (JSON.stringify(await db.get(store, id)) !== mark || (sale && (await db.byIndex('voids', 'shiftId', r.shiftId)).some(v => v.saleId === id))) { say('هاي الفاتورة تغيّرت من جهاز ثاني. سكّرها وافتحها من جديد'); return; }
         const note = await saveEdit(sale, r, next, diff);
         closeModal(back); after?.(); toast(`انحفظ التعديل. المجموع ${fmt(total)}${note}`);
@@ -1568,12 +1579,14 @@ async function openShift() {
 }
 
 function closeShiftFlow(t) {
+  const sid = S.shift.id;
   const back = openModal(`<h2>إغلاق الشفت ${closeBtn}</h2>
     <button class="btn-big" id="cnt" style="margin-bottom:10px">📦 اعمل جرد البضاعة أول</button>
     <div class="kv"><span>المفروض بالدرج</span><span class="num"><b>${fmt(t.expectedCash)}</b></span></div>
     <label>كم عدّيت بالدرج؟</label><input id="counted" inputmode="decimal" class="num" autofocus autocomplete="off">
     <div class="change" id="diff"></div>
     <label>ملاحظة (اختياري)</label><input id="cnote" autocomplete="off">
+    ${boss() ? '' : '<p class="muted">🔒 بعد الإغلاق ما بتقدر تعدّل إشي على الشفت. التعديل بيصير للمالك بس.</p>'}
     <button class="btn-dark btn-big" id="do-close" disabled style="margin-top:12px">إغلاق الشفت</button>`, m => {
     m.querySelector('#cnt').onclick = () => { closeModal(back); openAdmin('stock'); };
     const inp = m.querySelector('#counted'), btn = m.querySelector('#do-close'), diffEl = m.querySelector('#diff');
@@ -1586,7 +1599,9 @@ function closeShiftFlow(t) {
     });
     btn.onclick = async () => {
       if (btn.disabled) return; btn.disabled = true;
-      const counted = parseJOD(inp.value), cur = await db.get('shifts', S.shift.id) || S.shift; t = await shiftTotals(cur); // sales from another phone may have arrived meanwhile
+      const counted = parseJOD(inp.value), cur = await db.get('shifts', sid);
+      if (cur.closedAt) { toast('هالشفت انسكر من جهاز ثاني', true); closeModal(back); await reload(); renderPOS(); return; }
+      t = await shiftTotals(cur); // sales from another phone may have arrived meanwhile
       const closed = {
         ...cur, closedAt: nowISO(), closedById: S.user.id, closedByName: who(),
         countedFils: counted, expectedFils: t.expectedCash, diffFils: counted - t.expectedCash,
@@ -1722,17 +1737,19 @@ function openMoney() {
 async function moneyDetail(type, id, after) {
   const store = type === 'buy' ? 'purchases' : 'expenses';
   const r = (await db.all(store)).find(x => x.id === id); if (!r) return;
+  const can = await mayEdit(r);
   const body = type === 'buy'
     ? `<div class="kv">${r.lines.map(l => `<span>${esc(l.name)} × ${qtyFmt(l.qty)}</span><span class="num">${fmt(l.totalFils)}</span>`).join('')}
         <span class="sep"></span><span><b>المجموع</b></span><span class="num"><b>${fmt(r.totalFils)}</b></span></div>`
     : `<div class="kv"><span>النوع</span><span>${esc(r.kindName)}</span><span><b>المبلغ</b></span><span class="num"><b>${fmt(r.amountFils)}</b></span></div>`;
   const back = openModal(`<h2>${type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : '🧾 ' + esc(r.kindName)} ${closeBtn}</h2>${body}
     <p class="muted">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? '<br>' + esc(r.note) : ''}${editedTag(r)}</p>
-    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : `${type === 'buy' && !r.legacy ? '<button class="btn-big" id="medit" style="width:100%;margin-bottom:8px">✏️ تعديل الأصناف</button>' : ''}<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>`}`, m => {
+    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : !can ? `<p class="muted">${r.shiftId ? CLOSED_TXT : '🔒 انسجلت بدون شفت مفتوح، والتعديل عليها للمالك بس'}</p>` : `${type === 'buy' && !r.legacy ? '<button class="btn-big" id="medit" style="width:100%;margin-bottom:8px">✏️ تعديل الأصناف</button>' : ''}<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>`}`, m => {
     m.querySelector('#medit')?.addEventListener('click', () => editInvoice('buy', id, () => { closeModal(back); after?.(); }));
     m.querySelector('#mvoid')?.addEventListener('click', async () => {
       const owner = approver();
       if (!(await askPin('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة'))) return;
+      if (!(await mayEdit(r))) { toast(CLOSED_TXT, true); closeModal(back); after?.(); return; }
       const voided = { ...(await db.get(store, r.id)), voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
       const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
       if ((await db.get(store, r.id))?.voidedAt) { closeModal(back); after?.(); toast('هاي الحركة ملغية من قبل', true); return; }
@@ -2540,7 +2557,7 @@ function adminStock(body, focus, match = false) {
       await reload();
       const at = nowISO(), ops = [], bad = [], moves = await db.all('stock_moves'), doneEdits = [], doneCounts = []; clashes = [];
       // A count belongs to the open shift; one done right after closing belongs to the shift that was just closed.
-      const done = S.shift || (await db.all('shifts')).filter(s => s.closedAt > new Date(Date.now() - 3600e3).toISOString()).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0];
+      const done = S.shift || (await db.all('shifts')).filter(s => s.closedAt > new Date(Date.now() - 3600e3).toISOString()).sort((a, b) => b.closedAt.localeCompare(a.closedAt))[0], locked = !S.shift && !boss();
       const taken = new Map(S.products.filter(p => !p.merged_into).flatMap(p => codesOf(p).map(c => [codeKey(c), p.sku])));
       for (const [sku, e] of edits) {
         const p = S.products.find(x => x.sku === sku); if (!p) continue;
@@ -2575,7 +2592,7 @@ function adminStock(body, focus, match = false) {
         if (n === null) { bad.push(`${nameOf(sku)}: العدد "${c.text}" مش رقم`); continue; }
         // Compared with the stock at the moment it was typed, so cups sold while counting are still taken off.
         const was = stockOf(moves.filter(m => m.sku === sku && m.at <= c.at));
-        ops.push({ store: 'stock_moves', value: { id: uuid(), at: c.at, sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, shiftId: done?.id ?? null, userId: S.user.id, userName: who() } });
+        ops.push({ store: 'stock_moves', value: { id: uuid(), at: c.at, sku, qty: +(n - was).toFixed(3), reason: 'count', counted: n, shiftId: locked ? 'after-close' : done?.id ?? null, userId: S.user.id, userName: who() } });
         counted++; doneCounts.push([sku, c]);
       }
       held_ = bad;
@@ -2589,7 +2606,7 @@ function adminStock(body, focus, match = false) {
     } catch (e) { stop(esc(`ما انحفظ الجرد. اللي كتبته ما راح: اكبس حفظ كمان مرة (${errText(e)})`)); return; }
     stash(); if (!counts.size && !edits.size) body.querySelector('#sdraft')?.remove();
     btn.disabled = false; label();
-    toast(`انحفظ: ${counted} عدّ${changed ? `، ${changed} صنف تعدّلت معلوماته` : ''}`);
+    toast(`انحفظ: ${counted} عدّ${counted && !S.shift && !boss() ? ' بالمخزون، وما انحسب على الشفت المسكّر' : ''}${changed ? `، ${changed} صنف تعدّلت معلوماته` : ''}`);
     await reload(); await load(); draw(); showHeld(held_, true);
     if (S.screen === 'pos') renderGrid();
   };
@@ -2853,12 +2870,12 @@ async function shiftDetail(id, after) {
   const s = await db.get('shifts', id); if (!s || !seesShift(s)) return;
   const [sales, voids, cols, buys, exps, moves] = await Promise.all([db.byIndex('sales', 'shiftId', id), db.byIndex('voids', 'shiftId', id), db.byIndex('collections', 'shiftId', id),
     db.byIndex('purchases', 'shiftId', id), db.byIndex('expenses', 'shiftId', id), db.all('stock_moves')]);
-  const packs = await openedPacks(id);
+  const packs = await openedPacks(id), can = boss() || !s.closedAt;
   const t = await shiftTotals(s), dead = new Map(voids.map(v => [v.saleId, v])), end = s.closedAt || nowISO();
   const counts = countRows(moves, m => (m.shiftId ? m.shiftId === id : m.at >= s.openedAt && m.at <= end));
   const real = counts.filter(c => !c.first && c.diff), miss = real.filter(c => c.diff < 0), missVal = -miss.reduce((a, c) => a + c.value, 0);
   const money = (r, name, v) => `<div class="item ${r.voidedAt ? 'void' : ''}"><div class="row"><b>${esc(name)}</b><span class="num" style="text-align:end">${fmt(v)}</span></div>
-    <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? ' · ' + esc(r.note) : ''}</div>${r.lines ? `<div style="font-size:.85rem">${r.lines.map(l => `${qtyFmt(l.qty)}× ${esc(l.name)} <span class="num">${fmt(l.totalFils)}</span>`).join('، ')}</div>${r.voidedAt || r.legacy ? '' : `<button data-edbuy="${r.id}" style="margin-top:6px">✏️ تعديل</button>`}${editedTag(r)}` : ''}</div>`;
+    <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? ' · ' + esc(r.note) : ''}</div>${r.lines ? `<div style="font-size:.85rem">${r.lines.map(l => `${qtyFmt(l.qty)}× ${esc(l.name)} <span class="num">${fmt(l.totalFils)}</span>`).join('، ')}</div>${!can || r.voidedAt || r.legacy ? '' : `<button data-edbuy="${r.id}" style="margin-top:6px">✏️ تعديل</button>`}${editedTag(r)}` : ''}</div>`;
   const box = (title, n, html, open) => `<details ${open ? 'open' : ''}><summary><b>${title}</b> <span class="muted">(${n})</span></summary><div class="list">${html || '<p class="muted">ما في</p>'}</div></details>`;
   const back = openModal(`<h2>شفت ${esc(s.userName)} ${closeBtn}</h2><p class="muted">${spanTxt(s)}${s.closedByName && s.closedByName !== s.userName ? ` · سكّره ${esc(s.closedByName)}` : ''}</p>
     <h3>💰 الصندوق</h3>
@@ -2866,13 +2883,14 @@ async function shiftDetail(id, after) {
       <span>المفروض آخر الشفت</span><span class="num">${fmt(s.closedAt ? s.expectedFils ?? t.expectedCash : t.expectedCash)}</span>
       ${s.closedAt ? `<span>انعدّ آخر الشفت</span><span class="num">${fmt(s.countedFils)}</span><span><b>الفرق</b></span><span>${diffTxt(s.diffFils)}</span>` : ''}
       ${miss.length ? `<span><b>نقص البضاعة بسعر البيع</b></span><span class="num down"><b>${fmt(missVal)}</b></span>` : ''}</div>
+    ${can ? '' : `<p class="muted">${CLOSED_TXT}</p>`}
     ${boss() ? '<button id="scedit" style="width:100%">✏️ تعديل جرد البداية والنهاية</button>' : ''}
     ${s.edits?.length ? `<p class="muted">${s.edits.map(x => `✏️ ${esc(x.by)} ${dtm(x.at)}: ${x.diff.map(esc).join('، ')}`).join('<br>')}</p>` : ''}
     ${s.note ? `<p class="muted">ملاحظة: ${esc(s.note)}</p>` : ''}
     ${s.settled ? `<p class="alert" style="border-color:var(--good)">✅ تحاسب: ${dtm(s.settled.at)} · ${esc(s.settled.by)}${s.settled.note ? ` · ${esc(s.settled.note)}` : ''}</p>` : boss() && s.closedAt ? '<button class="btn-big" id="settle">✅ تمت المحاسبة على هالشفت</button>' : ''}
     <details><summary><b>📊 ملخص المبيعات</b> <span class="num">${fmt(t.total)}</span></summary>${totalsHTML(s, t)}</details>
     ${box('🧾 فواتير البيع', sales.length, sales.sort((a, b) => b.at.localeCompare(a.at)).map(x => `<div class="item ${dead.has(x.id) ? 'void' : ''}"><div class="row"><b>#${x.no}</b><span class="muted">${tm(x.at)} · ${METHOD_NAME[x.method]}${x.customerName ? ' · ' + esc(x.customerName) : ''}</span><b class="num" style="text-align:end">${fmt(x.totalFils)}</b></div>
-      <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · ${esc(x.userName)}${editedTag(x)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : x.legacy ? '' : `<button data-edsale="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join(''))}
+      <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · ${esc(x.userName)}${editedTag(x)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : !can || x.legacy ? '' : `<button data-edsale="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join(''))}
     ${box('🛒 المشتريات', buys.length, buys.map(r => money(r, r.supplier || 'مشتريات', r.totalFils)).join(''))}
     ${box('💸 المصاريف', exps.length, exps.map(r => money(r, r.kindName, r.amountFils)).join(''))}
     ${cols.length ? box('تحصيل ديون', cols.length, cols.map(c => `<div class="item row"><b>${esc(c.customerName)}</b><span class="num" style="text-align:end">${fmt(c.fils)} ${METHOD_NAME[c.method]}</span></div>`).join('')) : ''}
