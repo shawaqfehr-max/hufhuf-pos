@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 42; // same number as VERSION in sw.js
+const APP_V = 43; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 // A field comes back only while what was saved under it has not changed since, so an old draft never covers a newer price.
@@ -660,6 +660,7 @@ async function firstPrice(p) {
   await reload(); renderGrid(); addProduct(S.products.find(x => x.sku === p.sku));
 }
 function addProduct(p) {
+  if (isService(p)) { openTransfer(); return; } // a transfer moves cash and CliQ, it is not sold from the list
   if (p.price_fils == null && !p.price_presets) { firstPrice(p); return; }
   if (isLoose(p)) { addLoose(p); return; }
   if (p.category === 'tobacco_loose' && p.price_fils != null) { addOldLoose(p); return; }
@@ -847,6 +848,7 @@ const actions = {
   shift: () => openShift(),
   openShift: () => openShiftModal(),
   money: () => openMoney(),
+  transfer: () => openTransfer(),
   coffee: () => { if (boss()) openAdmin('perf', 'coffee'); },
   admin: () => openAdmin(),
   tasks: () => openAdmin('tasks'), count: () => openAdmin('stock'), shifts: () => openAdmin('shifts'), alerts: () => { if (boss()) openAdmin('alerts'); },
@@ -1529,20 +1531,20 @@ async function shiftTotals(shift, swap = {}) {
     db.byIndex('sales', 'shiftId', shift.id), db.byIndex('voids', 'shiftId', shift.id), db.byIndex('collections', 'shiftId', shift.id),
     db.byIndex('purchases', 'shiftId', shift.id), db.byIndex('expenses', 'shiftId', shift.id)]);
   const put = (rows, k) => (swap[k] ? [...rows.filter(r => !swap[k].some(x => x.id === r.id)), ...swap[k]] : rows);
-  sales = put(sales, 'sales'); voids = put(voids, 'voids'); buys = put(buys, 'purchases'); exps = put(exps, 'expenses');
+  sales = put(sales, 'sales'); voids = put(voids, 'voids'); buys = put(buys, 'purchases'); exps = put(exps, 'expenses'); cols = put(cols, 'collections');
   const voided = new Set(voids.map(v => v.saleId));
-  const t = { count: 0, total: 0, tobacco: 0, goods: 0, cash: 0, cliq: 0, credit: 0, giftCount: 0, giftValue: 0, voidCount: 0, voidValue: 0, colCash: 0, colCliq: 0 };
+  const t = { count: 0, total: 0, tobacco: 0, goods: 0, cash: 0, cliq: 0, credit: 0, giftCount: 0, giftValue: 0, voidCount: 0, voidValue: 0, colCash: 0, colCliq: 0, trCount: 0, trCash: 0, trCliq: 0 };
   for (const s of sales) {
     if (voided.has(s.id)) { t.voidCount++; t.voidValue += s.totalFils; continue; }
     if (s.kind === 'gift') { t.giftCount++; t.giftValue += s.lines.reduce((a, l) => a + l.qty * l.listFils, 0); continue; }
     t.count++; t.total += s.totalFils; t.tobacco += s.deptFils?.tobacco || 0; t.goods += s.deptFils?.goods || 0;
     for (const p of s.payments) t[p.method] += p.fils;
   }
-  for (const c of cols) { if (c.method === 'cash') t.colCash += c.fils; else t.colCliq += c.fils; }
+  for (const c of cols) { if (isTransfer(c)) { if (!c.voidedAt) { t.trCount++; t.trCash += c.fils; t.trCliq += c.cliqFils; } } else if (c.method === 'cash') t.colCash += c.fils; else t.colCliq += c.fils; }
   const fromDrawer = r => r.paidFrom === 'drawer' && !r.voidedAt;
   t.outBuys = buys.filter(fromDrawer).reduce((a, r) => a + r.totalFils, 0);
   t.outExps = exps.filter(fromDrawer).reduce((a, r) => a + r.amountFils, 0);
-  t.expectedCash = shift.openingFils + t.cash + t.colCash - t.outBuys - t.outExps;
+  t.expectedCash = shift.openingFils + t.cash + t.colCash + t.trCash - t.outBuys - t.outExps;
   return t;
 }
 
@@ -1559,6 +1561,7 @@ function totalsHTML(shift, t) {
     <span>كليك</span><span class="num">${fmt(t.cliq)}</span>
     <span>دين</span><span class="num">${fmt(t.credit)}</span>
     ${t.colCash || t.colCliq ? `<span>تحصيل ديون (كاش / كليك)</span><span class="num">${fmt(t.colCash)} / ${fmt(t.colCliq)}</span>` : ''}
+    ${t.trCount ? `<span>حوالات (${t.trCount}): للدرج</span><span>${signed(t.trCash)}</span><span>حوالات: لكليك</span><span>${signed(t.trCliq)}</span><span>ربح الحوالات</span><span>${signed(t.trCash + t.trCliq)}</span>` : ''}
     <span>هدايا</span><span class="num">${t.giftCount} (${fmt(t.giftValue)})</span>
     <span>فواتير ملغاة</span><span class="num">${t.voidCount} (${fmt(t.voidValue)})</span>
     <span class="sep"></span>
@@ -1673,7 +1676,7 @@ const EXPENSE_KINDS = [
   ['cleaning', 'تنظيف'], ['electric', 'كهربا'], ['transport', 'مواصلات وتوصيل'], ['rent', 'إيجار'],
   ['repair', 'صيانة'], ['other', 'أشي ثاني'],
 ];
-const PAID_NAME = { drawer: 'من الدرج', outside: 'من برّا الدرج' };
+const PAID_NAME = { drawer: 'من الدرج', cliq: 'من كليك', outside: 'من برّا الدرج' };
 const qtyFmt = q => (Number.isInteger(q) ? String(q) : String(+q.toFixed(3)));
 const GRAMS_RE = /^([\d.]+)\s*(غ|غم|غرام|جرام|g|gr|gram|grams)$/i;
 function parseQty(v) {
@@ -1683,14 +1686,18 @@ function parseQty(v) {
   return s && Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function paidFromHTML(outside = !S.shift) {
+// v: true = from outside (the old way), or 'drawer' / 'cliq' / 'outside'. drawer: there is a shift whose drawer could have paid.
+const paidKey = v => (v === true ? 'outside' : v === false ? 'drawer' : v);
+function paidFromHTML(v = !S.shift, drawer = Boolean(S.shift)) {
+  const on = k => `data-p="${k}" aria-pressed="${paidKey(v) === k}"`;
   return `<label>من وين انْدفع؟</label><div class="seg" id="paid">
-    <button type="button" data-p="drawer" ${S.shift ? `aria-pressed="${!outside}"` : 'disabled'}>من درج الشفت</button>
-    <button type="button" data-p="outside" aria-pressed="${outside}">من برّا الدرج (جيبي / كليك)</button></div>
-    ${S.shift ? '' : '<p class="muted" style="font-size:.85rem">ما في شفت مفتوح، فبينحسب من برّا الدرج.</p>'}`;
+    <button type="button" ${on('drawer')} ${drawer ? '' : 'disabled'}>من درج الشفت</button>
+    <button type="button" ${on('cliq')}>من كليك (البنك)</button>
+    <button type="button" ${on('outside')}>من جيبي / برّا</button></div>
+    ${drawer ? '' : '<p class="muted" style="font-size:.85rem">ما في شفت مفتوح، فما بينحسب من الدرج.</p>'}`;
 }
-function bindPaid(m, outside = !S.shift) {
-  let v = outside ? 'outside' : 'drawer';
+function bindPaid(m, v0 = !S.shift) {
+  let v = paidKey(v0);
   m.querySelector('#paid').addEventListener('click', e => {
     const b = e.target.closest('[data-p]'); if (!b || b.disabled) return;
     v = b.dataset.p; m.querySelectorAll('#paid [data-p]').forEach(x => x.setAttribute('aria-pressed', x === b));
@@ -1699,25 +1706,30 @@ function bindPaid(m, outside = !S.shift) {
 }
 
 async function moneyRecords() {
-  const [buys, exps] = await Promise.all([db.all('purchases'), db.all('expenses')]);
+  const [buys, exps, cols] = await Promise.all([db.all('purchases'), db.all('expenses'), db.all('collections')]);
   const mine = boss() ? null : await ownShiftIds();
-  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' }))].filter(r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || !r.shiftId || r.shiftId === S.shift?.id)))
+  return [...buys.map(r => ({ ...r, _type: 'buy' })), ...exps.map(r => ({ ...r, _type: 'exp' })), ...cols.filter(isTransfer).map(r => ({ ...r, _type: 'tr' }))].filter(r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || !r.shiftId || r.shiftId === S.shift?.id)))
     .sort((a, b) => b.at.localeCompare(a.at));
 }
 
 function openMoney() {
   const back = openModal(`<h2>💸 مشتريات ومصاريف ${closeBtn}</h2>
-    <div class="seg"><button class="btn-big" data-go="buy">🛒 شراء بضاعة أو مواد</button><button class="btn-big" data-go="exp">🧾 مصروف</button></div>
+    <div class="seg"><button class="btn-big" data-go="buy">🛒 شراء بضاعة أو مواد</button><button class="btn-big" data-go="exp">🧾 مصروف</button><button class="btn-big" data-go="tr">💱 حوالة</button></div>
+    <div id="mbox"></div>
     <div id="msum" class="kv" style="margin-top:10px"></div>
     <h3 style="margin:14px 0 6px">آخر الحركات</h3><div class="list" id="mlist"></div>`, m => {
     const draw = async () => {
+      boxCard(m.querySelector('#mbox'));
       const rows = await moneyRecords();
       const month = new Date().toISOString().slice(0, 7);
       const live = rows.filter(r => !r.voidedAt && r.at.startsWith(month));
       const sum = type => live.filter(r => r._type === type).reduce((a, r) => a + (r.totalFils ?? r.amountFils), 0);
       m.querySelector('#msum').innerHTML = `<span>مشتريات${boss() ? '' : 'ي'} هالشهر</span><span class="num">${fmt(sum('buy'))}</span>
-        <span>${boss() ? 'مصاريف' : 'مصاريفي'} هالشهر</span><span class="num">${fmt(sum('exp'))}</span>`;
-      m.querySelector('#mlist').innerHTML = rows.length ? rows.slice(0, 40).map(r => `
+        <span>${boss() ? 'مصاريف' : 'مصاريفي'} هالشهر</span><span class="num">${fmt(sum('exp'))}</span>
+        <span>ربح الحوالات هالشهر</span><span>${signed(live.filter(isTransfer).reduce((a, r) => a + feeOf(r), 0))}</span>`;
+      m.querySelector('#mlist').innerHTML = rows.length ? rows.slice(0, 40).map(r => isTransfer(r) ? `
+        <button class="item" style="text-align:start${r.voidedAt ? ';opacity:.5' : ''}" data-id="${r.id}" data-type="tr"><b>💱 ${esc(r.customerName)}</b><div style="font-size:.85rem">${r.voidedAt ? 'ملغية' : transferTxt(r)}</div>
+          <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)}${r.note ? ' · ' + esc(r.note) : ''}${editedTag(r)}</div></button>` : `
         <button class="item" style="text-align:start${r.voidedAt ? ';opacity:.5' : ''}" data-id="${r.id}" data-type="${r._type}">
           <div class="row"><b>${r._type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : '🧾 ' + esc(r.kindName)}</b>
             <span class="num" style="text-align:end">${fmt(r.totalFils ?? r.amountFils)}</span></div>
@@ -1726,7 +1738,7 @@ function openMoney() {
     };
     m.addEventListener('click', async e => {
       const go = e.target.closest('[data-go]');
-      if (go) { if (go.dataset.go === 'buy') startPurchase(draw); else openExpense(draw); return; }
+      if (go) { if (go.dataset.go === 'buy') startPurchase(draw); else if (go.dataset.go === 'tr') openTransfer(draw); else openExpense(draw); return; }
       const it = e.target.closest('[data-id]');
       if (it) moneyDetail(it.dataset.type, it.dataset.id, draw);
     });
@@ -1735,23 +1747,25 @@ function openMoney() {
 }
 
 async function moneyDetail(type, id, after) {
-  const store = type === 'buy' ? 'purchases' : 'expenses';
+  const store = { buy: 'purchases', exp: 'expenses', tr: 'collections' }[type], tr = type === 'tr';
   const r = (await db.all(store)).find(x => x.id === id); if (!r) return;
   const can = await mayEdit(r);
   const body = type === 'buy'
     ? `<div class="kv">${r.lines.map(l => `<span>${esc(l.name)} × ${qtyFmt(l.qty)}</span><span class="num">${fmt(l.totalFils)}</span>`).join('')}
         <span class="sep"></span><span><b>المجموع</b></span><span class="num"><b>${fmt(r.totalFils)}</b></span></div>`
+    : tr ? `<div class="kv"><span>${DIR_NAME[r.dir]}</span><span></span><span>الدرج</span><span>${signed(r.fils)}</span><span>كليك</span><span>${signed(r.cliqFils)}</span><span><b>ربحنا</b></span><span>${signed(feeOf(r))}</span></div>`
     : `<div class="kv"><span>النوع</span><span>${esc(r.kindName)}</span><span><b>المبلغ</b></span><span class="num"><b>${fmt(r.amountFils)}</b></span></div>`;
-  const back = openModal(`<h2>${type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : '🧾 ' + esc(r.kindName)} ${closeBtn}</h2>${body}
-    <p class="muted">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? '<br>' + esc(r.note) : ''}${editedTag(r)}</p>
-    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : !can ? `<p class="muted">${r.shiftId ? CLOSED_TXT : '🔒 انسجلت بدون شفت مفتوح، والتعديل عليها للمالك بس'}</p>` : `${type === 'buy' && !r.legacy ? '<button class="btn-big" id="medit" style="width:100%;margin-bottom:8px">✏️ تعديل الأصناف</button>' : ''}<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>`}`, m => {
-    m.querySelector('#medit')?.addEventListener('click', () => editInvoice('buy', id, () => { closeModal(back); after?.(); }));
+  const back = openModal(`<h2>${type === 'buy' ? '🛒 ' + esc(r.supplier || 'مشتريات') : tr ? '💱 ' + esc(r.customerName) : '🧾 ' + esc(r.kindName)} ${closeBtn}</h2>${body}
+    <p class="muted">${dtm(r.at)} · ${esc(r.userName)}${tr ? '' : ` · ${PAID_NAME[r.paidFrom]}`}${r.note ? '<br>' + esc(r.note) : ''}${editedTag(r)}</p>
+    ${r.voidedAt ? `<p class="warn">ملغي (${esc(r.voidedByName)})</p>` : !can ? `<p class="muted">${r.shiftId ? CLOSED_TXT : '🔒 انسجلت بدون شفت مفتوح، والتعديل عليها للمالك بس'}</p>` : `${r.legacy ? '' : `<button class="btn-big" id="medit" style="width:100%;margin-bottom:8px">✏️ ${type === 'buy' ? 'تعديل الأصناف' : tr ? 'تعديل الحوالة' : 'تعديل المصروف'}</button>`}<button class="btn-bad" id="mvoid" style="width:100%">إلغاء هاي الحركة</button>`}`, m => {
+    m.querySelector('#medit')?.addEventListener('click', () => { const ok = () => { closeModal(back); after?.(); }; if (type === 'buy') editInvoice('buy', id, ok); else if (tr) openTransfer(ok, id); else openExpense(ok, r); });
     m.querySelector('#mvoid')?.addEventListener('click', async () => {
       const owner = approver();
       if (!(await askPin('إلغاء', 'بدك تلغي هاي الحركة؟ بتضل مسجلة بس ما بتنحسب.', 'إلغاء الحركة'))) return;
       if (!(await mayEdit(r))) { toast(CLOSED_TXT, true); closeModal(back); after?.(); return; }
       const voided = { ...(await db.get(store, r.id)), voidedAt: nowISO(), voidedById: owner.id, voidedByName: owner.name };
-      const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : 'expense_void', { id: r.id })];
+      if (tr) Object.assign(voided, { was: { fils: voided.fils, cliqFils: voided.cliqFils }, fils: 0, cliqFils: 0 }); // zero, so a phone on an older version adds nothing either
+      const ops = [{ store, value: voided }, logEvent(type === 'buy' ? 'purchase_void' : tr ? 'transfer_void' : 'expense_void', tr ? { id: r.id, dir: r.dir, fils: r.fils, cliqFils: r.cliqFils, person: r.person } : { id: r.id, kind: r.kind, amountFils: r.amountFils })];
       if ((await db.get(store, r.id))?.voidedAt) { closeModal(back); after?.(); toast('هاي الحركة ملغية من قبل', true); return; }
       if (!r.legacy) { // take back exactly what this purchase added, also when a later count had already included it
         const net = new Map(); for (const v of await db.all('stock_moves')) if (v.refId === r.id && ['purchase', 'purchase_late'].includes(v.kind)) net.set(v.sku, (net.get(v.sku) || 0) + v.qty);
@@ -1764,22 +1778,137 @@ async function moneyDetail(type, id, after) {
   });
 }
 
-function openExpense(after) {
-  let kind = null;
-  const back = openModal(`<h2>🧾 مصروف ${closeBtn}</h2>
+/* ---------- money transfers for customers (cash against CliQ) ----------
+   Kept with the collections: fils = what came into the drawer (minus: went out), cliqFils = the same for the bank account.
+   Only the difference between the two is the shop's profit; the amounts themselves are never sales. */
+const isTransfer = r => r.type === 'transfer';
+const feeOf = r => r.fils + r.cliqFils;
+const DIR_NAME = { out: 'حوّلنا كليك وأخذنا كاش', in: 'وصلنا كليك وعطينا كاش' };
+const signed = v => `<b class="num ${tone(v)}" dir="ltr">${v > 0 ? '+' : v < 0 ? '-' : ''}${fmt(Math.abs(v))}</b>`;
+const transferTxt = r => `الدرج ${signed(r.fils)} · كليك ${signed(r.cliqFils)} · ربح ${signed(feeOf(r))}`;
+async function openTransfer(after, id) {
+  const r = id ? await db.get('collections', id) : null, mark = JSON.stringify(r);
+  if (id ? !r || r.voidedAt : !(await needShift())) return;
+  if (r && !(await mayEdit(r))) { toast(CLOSED_TXT, true); return; }
+  let dir = r?.dir || 'out', sure = false;
+  const back = openModal(`<h2>${r ? '✏️ تعديل الحوالة' : '💱 حوالة'} ${closeBtn}</h2>
+    <form id="tf"><div class="seg" id="tdir" style="grid-template-columns:1fr 1fr"><button type="button" class="btn-big" data-d="out">الزبون بيعطينا كاش<br><small>وإحنا بنحوّل كليك</small></button><button type="button" class="btn-big" data-d="in">الزبون بيحوّلنا كليك<br><small>وبياخد كاش</small></button></div>
+      <div class="row"><div><label id="lq"></label><input name="cliq" inputmode="decimal" class="num" autocomplete="off" value="${r ? fmt(Math.abs(r.cliqFils)) : ''}"></div>
+        <div><label id="lc"></label><input name="cash" inputmode="decimal" class="num" autocomplete="off" value="${r ? fmt(Math.abs(r.fils)) : ''}"></div></div>
+      <p class="alert" id="tsum"></p>
+      <label>اسم الزبون أو رقمه (اختياري)</label><input name="name" autocomplete="off" value="${esc(r?.person || '')}">
+      <label>ملاحظة (اختياري)</label><input name="note" autocomplete="off" value="${esc(r?.note || '')}">
+      <p class="warn" hidden></p><button class="btn-primary btn-big" style="margin-top:12px;width:100%">${r ? 'حفظ التعديلات' : 'حفظ الحوالة'}</button></form>`, m => {
+    const f = m.querySelector('#tf'), warn = f.querySelector('.warn'), say = t => { warn.hidden = false; warn.textContent = t; };
+    let typed = Boolean(r);
+    const read = () => { const q = parseJOD(f.elements.cliq.value), c = parseJOD(f.elements.cash.value), s = dir === 'out' ? 1 : -1; return q > 0 && c > 0 ? { fils: s * c, cliqFils: -s * q } : null; };
+    const draw = () => {
+      m.querySelectorAll('[data-d]').forEach(b => b.setAttribute('aria-pressed', b.dataset.d === dir));
+      m.querySelector('#lq').textContent = dir === 'out' ? 'كم حوّلنا كليك؟' : 'كم وصلنا كليك؟'; m.querySelector('#lc').textContent = dir === 'out' ? 'كم أخذنا كاش؟' : 'كم عطينا كاش؟';
+      const v = read(); m.querySelector('#tsum').innerHTML = v ? transferTxt(v) : 'اكتب المبلغين، والفرق بينهم ربحنا';
+      sure = false; warn.hidden = true;
+    };
+    m.querySelector('#tdir').addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (b) { dir = b.dataset.d; draw(); } });
+    f.elements.cash.addEventListener('input', () => { typed = f.elements.cash.value.trim() !== ''; });
+    f.elements.cliq.addEventListener('input', () => { if (!typed) f.elements.cash.value = f.elements.cliq.value; });
+    f.addEventListener('input', draw); draw();
+    f.addEventListener('submit', async e => {
+      e.preventDefault(); const btn = f.querySelector('.btn-primary'); if (btn.disabled) return;
+      const v = read(); if (!v) { say('اكتب المبلغين بالدينار، مثلاً 20 و 20.500'); return; }
+      if (feeOf(v) < 0 && !sure) { say(`هيك بنخسر ${fmt(-feeOf(v))}. إذا الأرقام صح اكبس حفظ كمان مرة`); sure = true; return; }
+      const now = nowISO(), person = f.elements.name.value.trim() || null, note = f.elements.note.value.trim() || null;
+      const base = { type: 'transfer', dir, method: 'cash', ...v, person, note, customerId: null, customerName: `حوالة${person ? ' ' + person : ''}` };
+      btn.disabled = true;
+      try {
+        if (!r) {
+          const rec = { id: uuid(), at: now, shiftId: S.shift.id, userId: S.user.id, userName: who(), ...base };
+          await db.putMany([{ store: 'collections', value: rec }, logEvent('transfer', { id: rec.id, dir, fils: v.fils, cliqFils: v.cliqFils, person })]);
+          closeModal(back); after?.(); toast(`انحفظت الحوالة. ربحنا ${fmt(feeOf(v))}`); return;
+        }
+        const diff = [r.dir !== dir && `${DIR_NAME[r.dir]} ← ${DIR_NAME[dir]}`, r.cliqFils !== v.cliqFils && `كليك ${fmt(Math.abs(r.cliqFils))} ← ${fmt(Math.abs(v.cliqFils))}`, r.fils !== v.fils && `كاش ${fmt(Math.abs(r.fils))} ← ${fmt(Math.abs(v.fils))}`,
+          r.person !== person && `الاسم ${r.person || '—'} ← ${person || '—'}`, r.note !== note && `ملاحظة ${r.note || '—'} ← ${note || '—'}`].filter(Boolean);
+        if (!diff.length) { closeModal(back); return; }
+        const next = { ...r, ...base, updatedAt: now, edits: [...(r.edits || []), { at: now, by: who(), diff }] };
+        if (await saveMoneyEdit('collections', r, next, mark, diff, 'transfer_edit', say)) { closeModal(back); after?.(); toast('انحفظ التعديل'); }
+        btn.disabled = false;
+      } catch { btn.disabled = false; say('ما انحفظ. جرّب كمان مرة'); }
+    });
+  });
+}
+// One password, then the record, its closed shift and the log together. extra: other records that change with it.
+async function saveMoneyEdit(store, r, next, mark, diff, event, say, extra = async () => []) {
+  if (!(await askPin('حفظ التعديل', diff.map(esc).join('<br>'), 'احفظ'))) return false;
+  if (!(await mayEdit(r))) { say(CLOSED_TXT); return false; }
+  if (JSON.stringify(await db.get(store, r.id)) !== mark) { say('هاي الحركة تغيّرت من جهاز ثاني. سكّر الشاشة وافتحها من جديد'); return false; }
+  await db.putMany([{ store, value: next }, ...await extra(), ...await closedOps(r.shiftId, { [store]: [next] }), logEvent(event, { id: r.id, diff })]);
+  return true;
+}
+// An expense that went into the stock as cups or sugar: its stock follows the corrected amount and count.
+async function expenseStock(r, next) {
+  const all = (await db.all('stock_moves')).map(m => ({ ...m })), l = all.find(m => m.id === `link-${r.id}`); if (!l) return [];
+  const before = new Map(all.map(m => [m.id, JSON.stringify(m)])), now = next.updatedAt, item = S.products.find(p => p.sku === l.sku), g = goodsIn(next);
+  const stays = g && item === (g.what === 'cup' ? cupItem() : sugarItem()), qty = stays ? g.qty : 0;
+  shiftNextCount(all, l.sku, l.at, +(qty - l.qty).toFixed(4), now);
+  Object.assign(l, { qty, costFils: stays ? next.amountFils : 0, updatedAt: now }); if (!stays) { l.fromExpense = false; l.refId = null; } // an ordinary expense again
+  const ops = all.filter(m => before.get(m.id) !== JSON.stringify(m)).map(value => ({ store: 'stock_moves', value }));
+  if (stays && item.last_bought_at === r.at) ops.push({ store: 'products', value: { ...item, cost_fils: Math.round(next.amountFils / qty), updatedAt: now } });
+  return ops;
+}
+
+/* ---------- how much cash and how much in the bank ----------
+   The owner types two numbers once: the cash kept outside the drawer, and the CliQ account. From then on:
+   drawer = what the open shift should hold (or the last count); outside = typed + what was taken out between one shift's end and
+   the next one's start; bank = typed + every CliQ payment in, minus what was paid or sent from it. */
+async function boxNow() {
+  const shifts = (await db.all('shifts')).filter(s => !s.legacy).sort((a, b) => a.openedAt.localeCompare(b.openedAt)), open = shifts.filter(s => !s.closedAt).pop();
+  const endOf = s => s.countedFils ?? s.expectedFils ?? 0, lastShut = shifts.filter(s => s.closedAt).sort((a, b) => a.closedAt.localeCompare(b.closedAt)).pop();
+  const drawer = open ? (await shiftTotals(open)).expectedCash : lastShut ? endOf(lastShut) : 0, b = SHOP.box;
+  if (!b) return { drawer, open };
+  const [sales, voids, cols, buys, exps] = await Promise.all(['sales', 'voids', 'collections', 'purchases', 'expenses'].map(s => db.all(s)));
+  const T = b.at, dead = new Set(voids.map(v => v.saleId)); let safe = b.safeFils, bank = b.bankFils;
+  shifts.forEach((s, i) => { if (i && s.openedAt > T && shifts[i - 1].closedAt) safe += endOf(shifts[i - 1]) - s.openingFils; });
+  for (const s of sales) if (s.at > T && !s.legacy && !dead.has(s.id)) for (const p of s.payments || []) if (p.method === 'cliq') bank += p.fils;
+  for (const c of cols) if (c.at > T && !c.voidedAt) bank += isTransfer(c) ? c.cliqFils : c.method === 'cliq' ? c.fils : 0;
+  // A paper invoice carries its own date: written today for today counts, one from before the starting day was paid before it.
+  const since = r => r.at > T || (r.enteredAt > T && dayOf(r.at) >= dayOf(T));
+  for (const r of [...buys, ...exps]) if (r.paidFrom === 'cliq' && !r.voidedAt && !r.legacy && since(r)) bank -= r.totalFils ?? r.amountFils;
+  return { drawer, open, safe, bank, cash: drawer + safe, total: drawer + safe + bank, at: T, by: b.by };
+}
+async function boxCard(box) {
+  if (!boss() || !box) return;
+  const b = await boxNow(), set = b.total != null;
+  box.innerHTML = `<div class="item"><b>💰 كم معنا هلأ</b>${set ? `<div class="tiles"><div class="tile"><small>كاش</small><b class="num" id="bx-cash" dir="ltr">${fmt(b.cash)}</b></div><div class="tile"><small>بالبنك (كليك)</small><b class="num" id="bx-bank" dir="ltr">${fmt(b.bank)}</b></div><div class="tile"><small>المجموع</small><b class="num" id="bx-all" dir="ltr">${fmt(b.total)}</b></div></div>
+      <div class="kv"><span>${b.open ? 'المفروض بالدرج هلأ' : 'بالدرج من آخر إغلاق'}</span><span class="num">${fmt(b.drawer)}</span><span>كاش برّا الدرج</span><span class="num" dir="ltr">${fmt(b.safe)}</span></div>
+      <p class="muted" style="font-size:.8rem">محسوب من أرقام ${dtm(b.at)} (${esc(b.by)}).</p>` : '<p class="muted">اكتب الرقمين مرة وحدة، وبعدها بينحسب لحاله مع كل بيع وشراء ومصروف وحوالة.</p>'}
+    <details ${set ? '' : 'open'}><summary>${set ? 'صحّح الأرقام' : 'أرقام البداية'}</summary><form><div class="row"><div><label>كاش برّا الدرج (دينار)</label><input name="safe" inputmode="decimal" class="num" autocomplete="off"></div><div><label>رصيد كليك بالبنك هلأ</label><input name="bank" inputmode="decimal" class="num" autocomplete="off"></div></div>
+      <p class="muted" style="font-size:.8rem">الكاش اللي بالدرج (${fmt(b.drawer)}) بينحسب لحاله، لا تكتبه. إذا ما في كاش برّا اكتب 0.</p><p class="warn" hidden></p><button class="btn-primary btn-big" style="width:100%">احفظ</button></form></details></div>`;
+  box.querySelector('form').addEventListener('submit', async e => {
+    e.preventDefault(); const f = e.target, v = k => (f.elements[k].value.trim() === '' ? null : parseJOD(f.elements[k].value)), safe = v('safe'), bank = v('bank'), w = f.querySelector('.warn');
+    if (safe === null || bank === null) { w.hidden = false; w.textContent = 'اكتب الرقمين بالدينار'; return; }
+    if (!(await askPin('أرقام الكاش والبنك', `كاش برّا الدرج ${fmt(safe)}<br>كليك بالبنك ${fmt(bank)}`, 'احفظ'))) return;
+    const next = { ...SHOP, ...(await db.getMeta('shop', {})), box: { safeFils: safe, bankFils: bank, at: nowISO(), by: who() } };
+    await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }, logEvent('box_set', { safeFils: safe, bankFils: bank })]); SHOP = next; await boxCard(box); toast('انحفظت الأرقام');
+  });
+}
+
+async function openExpense(after, old) { // old: the expense being corrected
+  const r = old ? await db.get('expenses', old.id) : null, mark = JSON.stringify(r);
+  if (r && !(await mayEdit(r))) { toast(CLOSED_TXT, true); return; }
+  let kind = r?.kind ?? null;
+  const back = openModal(`<h2>${r ? '✏️ تعديل المصروف' : '🧾 مصروف'} ${closeBtn}</h2>
     <form id="ef"><label>شو المصروف؟</label>
-      <div class="seg" id="ekind" style="flex-wrap:wrap">${EXPENSE_KINDS.map(([k, t]) => `<button type="button" class="chip" data-k="${k}">${t}</button>`).join('')}</div>
-      <input name="other" placeholder="اكتب شو هو" hidden autocomplete="off">
-      <label>المبلغ (دينار)</label><input name="amount" inputmode="decimal" class="num" autocomplete="off">
-      ${paidFromHTML()}
-      <label>ملاحظة (اختياري)</label><input name="note" autocomplete="off">
+      <div class="seg" id="ekind" style="flex-wrap:wrap">${EXPENSE_KINDS.map(([k, t]) => `<button type="button" class="chip" data-k="${k}" aria-pressed="${k === kind}">${t}</button>`).join('')}</div>
+      <input name="other" placeholder="اكتب شو هو" ${kind === 'other' ? `value="${esc(r.kindName)}"` : 'hidden'} autocomplete="off">
+      <label>المبلغ (دينار)</label><input name="amount" inputmode="decimal" class="num" autocomplete="off" value="${r ? fmt(r.amountFils) : ''}">
+      ${r ? paidFromHTML(r.paidFrom, Boolean(r.shiftId)) : paidFromHTML()}
+      <label>ملاحظة (اختياري)</label><input name="note" autocomplete="off" value="${esc(r?.note || '')}">
       <p class="warn" hidden></p>
       <div id="goods" class="alert" hidden>هاي بضاعة بتنعدّ؟ سجّلها شراء عشان تنزل بالمخزون وتنحسب كلفتها. إذا لأ (صيانة مثلاً) اكبس حفظ كمان مرة.<button type="button" id="togoods" style="width:100%;margin-top:6px">🛒 سجّلها شراء</button></div>
-      <button class="btn-primary btn-big" style="margin-top:12px">حفظ المصروف</button></form>`, m => {
-    const f = m.querySelector('#ef'); const paid = bindPaid(m), forget = autoKeep(f, `hufhuf-exp-${S.user.id}`);
+      <button class="btn-primary btn-big" style="margin-top:12px">${r ? 'حفظ التعديلات' : 'حفظ المصروف'}</button></form>`, m => {
+    const f = m.querySelector('#ef'); const paid = r ? bindPaid(m, r.paidFrom) : bindPaid(m), forget = autoKeep(f, `hufhuf-exp-${S.user.id}${r ? '-' + r.id : ''}`);
     m.querySelector('#ekind').addEventListener('click', e => {
       const b = e.target.closest('[data-k]'); if (!b) return;
-      if (b.dataset.k === 'cups') { toGoods('#add-cup'); return; }
+      if (b.dataset.k === 'cups' && !r) { toGoods('#add-cup'); return; }
       kind = b.dataset.k; m.querySelectorAll('#ekind [data-k]').forEach(x => x.setAttribute('aria-pressed', x === b));
       f.other.hidden = kind !== 'other'; if (kind === 'other') f.other.focus(); else f.amount.focus();
     });
@@ -1799,11 +1928,19 @@ function openExpense(after) {
       const btn = f.querySelector('.btn-primary'); if (btn.disabled) return;
       warn.hidden = true;
       if (!kind) return say('اختار نوع المصروف');
-      if (kind === 'other' && !asked && maybe()) { asked = true; m.querySelector('#goods').hidden = false; return; }
+      if (!r && kind === 'other' && !asked && maybe()) { asked = true; m.querySelector('#goods').hidden = false; return; }
       const kindName = kind === 'other' ? f.other.value.trim() : EXPENSE_KINDS.find(k => k[0] === kind)[1];
       if (!kindName) return say('اكتب شو المصروف');
       const amount = parseJOD(f.amount.value);
       if (!amount) return say('اكتب المبلغ بالدينار، مثلاً 1.500');
+      if (r) {
+        const now = nowISO(), note = f.note.value.trim() || null, next = { ...r, kind, kindName, amountFils: amount, paidFrom: paid(), note, updatedAt: now };
+        const diff = [r.kindName !== kindName && `${r.kindName} ← ${kindName}`, r.amountFils !== amount && `المبلغ ${fmt(r.amountFils)} ← ${fmt(amount)}`, r.paidFrom !== next.paidFrom && `${PAID_NAME[r.paidFrom]} ← ${PAID_NAME[next.paidFrom]}`, (r.note || null) !== note && `ملاحظة ${r.note || '—'} ← ${note || '—'}`].filter(Boolean);
+        if (!diff.length) { forget(); closeModal(back); return; }
+        next.edits = [...(r.edits || []), { at: now, by: who(), diff }]; btn.disabled = true;
+        try { if (await saveMoneyEdit('expenses', r, next, mark, diff, 'expense_edit', say, () => expenseStock(r, next))) { forget(); await reload(); closeModal(back); after?.(); toast('انحفظ التعديل'); } } catch { say('ما انحفظ التعديل. جرّب كمان مرة'); }
+        btn.disabled = false; return;
+      }
       const rec = { id: uuid(), at: nowISO(), userId: S.user.id, userName: who(), shiftId: S.shift?.id ?? null,
         kind, kindName, amountFils: amount, paidFrom: paid(), note: f.note.value.trim() || null };
       btn.disabled = true;
@@ -2626,7 +2763,7 @@ async function adminPerf(body, focus) {
   let period = 'month';
   body.innerHTML = `<div class="seg" id="pp"><button data-p="today">اليوم</button><button data-p="week">آخر 7 أيام</button><button data-p="month" aria-pressed="true">هالشهر</button><button data-p="all">الكل</button></div><div id="ppos"></div><div id="pbody"><p class="muted">عم نحسب…</p></div>`;
   if (!focus) positionCard(body.querySelector('#ppos'));
-  const [sales, voids, exps, shifts, buys, moves] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases'), db.all('stock_moves')]);
+  const [sales, voids, exps, shifts, buys, moves, cols] = await Promise.all([db.all('sales'), db.all('voids'), db.all('expenses'), db.all('shifts'), db.all('purchases'), db.all('stock_moves'), db.all('collections')]);
   const voided = new Set(voids.map(v => v.saleId));
   const bySku = new Map(S.products.map(p => [p.sku, p]));
   const asGoods = new Set(moves.filter(m => m.fromExpense).map(m => m.refId)), inAt = p => moves.filter(m => p && m.sku === p.sku && m.fromExpense).map(m => m.at).sort()[0]; // expenses that are goods now: counted cup by cup, not twice
@@ -2705,6 +2842,7 @@ async function adminPerf(body, focus) {
       || (focus === 'coffee' ? `<h3 id="coffee">☕ القهوة والساخن</h3><p class="muted">ما في بيع ساخن ولا مشتريات مواد للساخن بهالفترة. جرّب "الكل"، وسجّل البن والحليب والسكر والكاسات من 💸 كمشتريات "مواد للقهوة" بتصنيف ساخن.</p>` : '');
     const expTotal = exps.filter(e => !e.voidedAt && !asGoods.has(e.id) && e.at >= from).reduce((a, e) => a + e.amountFils, 0);
     for (const e of exps) if (!e.voidedAt && !asGoods.has(e.id) && e.at >= from) { const dd = days.get(dayOf(e.at)) || { rev: 0, cost: 0, inv: 0, exp: 0 }; dd.exp += e.amountFils; days.set(dayOf(e.at), dd); }
+    let fees = 0; for (const c of cols) if (isTransfer(c) && !c.voidedAt && c.at >= from) { const dd = days.get(dayOf(c.at)) || { rev: 0, cost: 0, inv: 0, exp: 0 }; dd.cost -= feeOf(c); fees += feeOf(c); days.set(dayOf(c.at), dd); } // profit without being sales
     const dayHTML = `<h3>📅 يوم بيوم</h3><table class="ptable"><tr><th>اليوم</th><th>فواتير</th><th>مبيعات</th><th>ربح البيع</th><th>مصاريف</th><th>الصافي</th></tr>
       ${[...days.entries()].sort((a, b) => b[0].localeCompare(a[0])).map(([d, v]) => `<tr><td>${d}</td><td class="num">${v.inv || '—'}</td><td class="num">${fmt(v.rev)}</td>
         <td class="num ${tone(v.rev - v.cost)}">${fmt(v.rev - v.cost)}</td><td class="num">${v.exp ? fmt(v.exp) : '—'}</td><td class="num ${tone(v.rev - v.cost - v.exp)}">${fmt(v.rev - v.cost - v.exp)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">ما في حركة</td></tr>'}</table>`;
@@ -2712,7 +2850,7 @@ async function adminPerf(body, focus) {
       ${saleRows.sort((a, b) => b.s.at.localeCompare(a.s.at)).slice(0, 300).map(r => `<tr><td>${r.s.legacy ? dayOf(r.s.at) : dtm(r.s.at)}</td><td>${esc(r.s.userName || '')}</td>
         <td>${r.s.lines.map(l => `${l.qty > 1 ? qtyFmt(l.qty) + '× ' : ''}${esc(l.name)}`).join('، ')}${r.s.kind === 'gift' ? ' <span class="muted">(هدية)</span>' : ''}</td>
         <td class="num">${fmt(r.rev)}</td><td class="num ${tone(r.rev - r.cost)}">${fmt(r.rev - r.cost)}</td></tr>`).join('')}</table></details>`;
-    const gross = revKnown - cogs, net = gross - expTotal;
+    const gross = revKnown - cogs, net = gross + fees - expTotal;
     const unknownRev = rev - revKnown;
     const rows = [...items.values()].sort((a, b) => (b.known ? b.rev - b.cost : -1e12) - (a.known ? a.rev - a.cost : -1e12));
     const losers = rows.filter(r => r.known && r.rev - r.cost < 0);
@@ -2729,6 +2867,7 @@ async function adminPerf(body, focus) {
         <div class="tile"><small>المصاريف</small><b class="num">${fmt(expTotal)}</b><small>مي، غاز، إيجار…</small></div>
         <div class="tile ${net >= 0 ? 'good' : 'bad'}"><small>الصافي</small><b class="num">${fmt(net)}</b><small>${net >= 0 ? 'رايح للربح ✓' : 'رايح للخسارة ✗'}</small></div>
       </div>
+      ${fees ? `<p class="muted">💱 ربح الحوالات ${signed(fees)} (محسوب بالصافي، ومش محسوب بالمبيعات).</p>` : ''}
       ${assumedRev ? `<p class="alert">⚠️ مبيعات بقيمة <b class="num">${fmt(assumedRev)}</b> أصنافها لسا بدون تكلفة، فانحسبت تكلفتها = سعر البيع (ربحها صفر). دخّل التكلفة من 📦 المخزون أو مع الشراء، والربح بيتصحح لحاله.</p>` : ''}
       ${giftList ? `<p class="muted">هدايا: قيمتها ${fmt(giftList)}، كلّفت ${fmt(giftCost)} (محسوبة بالربح).</p>` : ''}
       ${losers.length ? `<p class="alert" style="border-color:var(--bad)">🔻 أصناف عم تخسر: ${losers.map(r => esc(r.name)).join('، ')}</p>` : ''}
@@ -2875,7 +3014,8 @@ async function shiftDetail(id, after) {
   const counts = countRows(moves, m => (m.shiftId ? m.shiftId === id : m.at >= s.openedAt && m.at <= end));
   const real = counts.filter(c => !c.first && c.diff), miss = real.filter(c => c.diff < 0), missVal = -miss.reduce((a, c) => a + c.value, 0);
   const money = (r, name, v) => `<div class="item ${r.voidedAt ? 'void' : ''}"><div class="row"><b>${esc(name)}</b><span class="num" style="text-align:end">${fmt(v)}</span></div>
-    <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? ' · ' + esc(r.note) : ''}</div>${r.lines ? `<div style="font-size:.85rem">${r.lines.map(l => `${qtyFmt(l.qty)}× ${esc(l.name)} <span class="num">${fmt(l.totalFils)}</span>`).join('، ')}</div>${!can || r.voidedAt || r.legacy ? '' : `<button data-edbuy="${r.id}" style="margin-top:6px">✏️ تعديل</button>`}${editedTag(r)}` : ''}</div>`;
+    <div class="muted" style="font-size:.8rem">${dtm(r.at)} · ${esc(r.userName)} · ${PAID_NAME[r.paidFrom]}${r.note ? ' · ' + esc(r.note) : ''}</div>${r.lines ? `<div style="font-size:.85rem">${r.lines.map(l => `${qtyFmt(l.qty)}× ${esc(l.name)} <span class="num">${fmt(l.totalFils)}</span>`).join('، ')}</div>${!can || r.voidedAt || r.legacy ? '' : `<button data-edbuy="${r.id}" style="margin-top:6px">✏️ تعديل</button>`}${editedTag(r)}` : `${!can || r.voidedAt || r.legacy ? '' : `<button data-edexp="${r.id}" style="margin-top:6px">✏️ تعديل</button>`}${editedTag(r)}`}</div>`;
+  const debts = cols.filter(c => !isTransfer(c)), trs = cols.filter(isTransfer);
   const box = (title, n, html, open) => `<details ${open ? 'open' : ''}><summary><b>${title}</b> <span class="muted">(${n})</span></summary><div class="list">${html || '<p class="muted">ما في</p>'}</div></details>`;
   const back = openModal(`<h2>شفت ${esc(s.userName)} ${closeBtn}</h2><p class="muted">${spanTxt(s)}${s.closedByName && s.closedByName !== s.userName ? ` · سكّره ${esc(s.closedByName)}` : ''}</p>
     <h3>💰 الصندوق</h3>
@@ -2893,12 +3033,14 @@ async function shiftDetail(id, after) {
       <div class="muted" style="font-size:.85rem">${x.lines.map(l => `${l.qty}× ${esc(l.name)}`).join('، ')} · ${esc(x.userName)}${editedTag(x)}</div>${dead.has(x.id) ? `<div class="warn">ملغاة: ${esc(dead.get(x.id).reason)} (${esc(dead.get(x.id).userName)})</div>` : !can || x.legacy ? '' : `<button data-edsale="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join(''))}
     ${box('🛒 المشتريات', buys.length, buys.map(r => money(r, r.supplier || 'مشتريات', r.totalFils)).join(''))}
     ${box('💸 المصاريف', exps.length, exps.map(r => money(r, r.kindName, r.amountFils)).join(''))}
-    ${cols.length ? box('تحصيل ديون', cols.length, cols.map(c => `<div class="item row"><b>${esc(c.customerName)}</b><span class="num" style="text-align:end">${fmt(c.fils)} ${METHOD_NAME[c.method]}</span></div>`).join('')) : ''}
+    ${trs.length ? box('💱 الحوالات', trs.length, trs.map(x => `<div class="item"><b>${esc(x.customerName)}</b><div style="font-size:.9rem">${x.voidedAt ? `<span class="warn">ملغية (${esc(x.voidedByName)})</span>` : transferTxt(x)}</div><div class="muted" style="font-size:.8rem">${dtm(x.at)} · ${esc(x.userName)}${x.note ? ' · ' + esc(x.note) : ''}${editedTag(x)}</div>${!can || x.voidedAt ? '' : `<button data-edtr="${x.id}" style="margin-top:6px">✏️ تعديل</button>`}</div>`).join('')) : ''}
+    ${debts.length ? box('تحصيل ديون', debts.length, debts.map(c => `<div class="item row"><b>${esc(c.customerName)}</b><span class="num" style="text-align:end">${fmt(c.fils)} ${METHOD_NAME[c.method]}</span></div>`).join('')) : ''}
     ${packs.length ? box('🚬 باكيتات انفتحت للفرط', packs.length, packs.map(e => `<div class="item row"><b>${esc(e.data.name)}</b><span class="muted" style="text-align:end">${tm(e.at)} · ${esc(e.userName)}</span></div>`).join('')) : ''}
     ${box('📦 الجرد', counts.length, counts.length ? `<table class="ptable"><tr><th>الصنف</th><th>المفروض</th><th>انعدّ</th><th>الفرق</th><th>قيمته</th></tr>${[...counts].sort((a, b) => a.first - b.first || a.value - b.value).map(c => `<tr><td>${esc(c.name)}</td><td class="num">${c.first ? 'أول جرد' : qtyFmt(c.was)}</td><td class="num">${qtyFmt(c.m.counted)}</td><td class="num ${c.first ? '' : tone(c.diff)}">${c.first ? '—' : qtyFmt(c.diff)}</td><td class="num">${c.first ? '—' : fmt(c.value)}</td></tr>`).join('')}</table>` : '', miss.length > 0)}`, m => {
     const again = () => { closeModal(back); after?.(); shiftDetail(id, after); };
     m.querySelector('#scedit')?.addEventListener('click', () => editShiftCounts(id, again));
-    m.addEventListener('click', e => { const a = e.target.closest('[data-edsale]'), b = e.target.closest('[data-edbuy]'); if (a) editInvoice('sale', a.dataset.edsale, again); if (b) editInvoice('buy', b.dataset.edbuy, again); });
+    m.addEventListener('click', e => { const a = e.target.closest('[data-edsale]'), b = e.target.closest('[data-edbuy]'); if (a) editInvoice('sale', a.dataset.edsale, again); if (b) editInvoice('buy', b.dataset.edbuy, again);
+      const x = e.target.closest('[data-edexp]'), t2 = e.target.closest('[data-edtr]'); if (x) openExpense(again, { id: x.dataset.edexp }); if (t2) openTransfer(again, t2.dataset.edtr); });
     m.querySelector('#settle')?.addEventListener('click', async () => {
       const note = await promptModal({ title: 'تمت المحاسبة', label: 'ملاحظة (اختياري)، مثلاً: دفع 2.000', required: false, okText: 'سجّل' });
       if (note === null) return;
@@ -3056,7 +3198,7 @@ async function adminTasks(body) {
 // The row under the top bar: tasks for everyone, alerts for owners.
 function renderStrip() {
   const el = $('#strip'); if (!el || !S.user) return;
-  el.innerHTML = `<button data-act="tasks">📋 المهام${S.tasks ? ` <b class="num">${S.tasks}</b>` : ''}</button><button data-act="count">📦 الجرد</button><button data-act="shifts">🗓️ الشفتات</button>${boss() ? `<button data-act="alerts">🔔 تنبيهات${S.unseen ? ` <b class="num">${S.unseen}</b>` : ''}</button>` : ''}`;
+  el.innerHTML = `<button data-act="tasks">📋 المهام${S.tasks ? ` <b class="num">${S.tasks}</b>` : ''}</button><button data-act="transfer">💱 حوالة</button><button data-act="count">📦 الجرد</button><button data-act="shifts">🗓️ الشفتات</button>${boss() ? `<button data-act="alerts">🔔 تنبيهات${S.unseen ? ` <b class="num">${S.unseen}</b>` : ''}</button>` : ''}`;
 }
 let boardTimer = null;
 function refreshBoard() { // after every change; waits a moment so selling is never slowed down
@@ -3066,7 +3208,7 @@ function refreshBoard() { // after every change; waits a moment so selling is ne
 
 /* ---------- where the business stands: what it owns now against the money put in ---------- */
 async function positionCard(box) {
-  const lv = await stockLevels(), pos = SHOP.position || {};
+  const lv = await stockLevels(), live = await boxNow(), pos = { ...SHOP.position, ...(live.total != null ? { cashFils: live.total } : {}) };
   let stock = 0, noCost = 0, unknown = 0;
   for (const p of S.products) {
     const r = lv.get(p.sku); if (isHotDrink(p) || p.price_presets || !(visible(p) || p.status === 'supply')) continue;
@@ -3078,16 +3220,16 @@ async function positionCard(box) {
   const has = pos.capitalFils != null && pos.cashFils != null, net = has ? pos.cashFils + stock + debts - (pos.duesFils || 0) - pos.capitalFils : null;
   box.innerHTML = `<details class="item" ${has ? '' : 'open'}><summary><b>💼 وضع هُفهف</b> ${has ? unknown || noCost ? '<span class="muted">مش نهائي: بده جرد كامل</span>' : `<b class="num ${tone(net)}">${net >= 0 ? 'ربح' : 'خسارة'} ${fmt(Math.abs(net))}</b>` : '<span class="muted">عبّي رقمين وبينحسب</span>'}</summary>
     <form><div class="row"><div><label>اللي اندفع من جيوبكم (دينار)</label><input name="cap" inputmode="decimal" class="num" value="${pos.capitalFils != null ? fmt(pos.capitalFils) : ''}" autocomplete="off"></div>
-      <div><label>الكاش والكليك معكم هلأ</label><input name="cash" inputmode="decimal" class="num" value="${pos.cashFils != null ? fmt(pos.cashFils) : ''}" autocomplete="off"></div></div>
+      ${live.total != null ? '' : `<div><label>الكاش والكليك معكم هلأ</label><input name="cash" inputmode="decimal" class="num" value="${pos.cashFils != null ? fmt(pos.cashFils) : ''}" autocomplete="off"></div>`}</div>
       <label>عليكم وما اندفع (إيجار، مورّد)</label><input name="dues" inputmode="decimal" class="num" value="${pos.duesFils ? fmt(pos.duesFils) : ''}" autocomplete="off">
       <button class="btn-primary btn-big" style="margin-top:8px">احسب</button></form>
-    <div class="kv" style="margin-top:8px"><span>كاش وكليك</span><span class="num">${pos.cashFils != null ? fmt(pos.cashFils) : '—'}</span><span>بضاعة بالمخزون (بالكلفة)</span><span class="num">${fmt(stock)}</span>
+    <div class="kv" style="margin-top:8px">${live.total != null ? `<span>كاش</span><span class="num">${fmt(live.cash)}</span><span>بالبنك (كليك)</span><span class="num">${fmt(live.bank)}</span>` : `<span>كاش وكليك</span><span class="num">${pos.cashFils != null ? fmt(pos.cashFils) : '—'}</span>`}<span>بضاعة بالمخزون (بالكلفة)</span><span class="num">${fmt(stock)}</span>
       ${debts ? `<span>ديون إلكم</span><span class="num">${fmt(debts)}</span>` : ''}${pos.duesFils ? `<span>عليكم</span><span class="num">-${fmt(pos.duesFils)}</span>` : ''}<span>اللي اندفع من جيوبكم</span><span class="num">${pos.capitalFils != null ? '-' + fmt(pos.capitalFils) : '—'}</span></div>
     ${has && (unknown || noCost) ? `<p>الحساب بالموجود حالياً: <b class="num">${fmt(net)}</b></p>` : ''}
-    ${pos.at ? `<p class="muted" style="font-size:.8rem">الكاش مكتوب ${dtm(pos.at)}. حدّثه قبل ما تعتمد على الرقم.</p>` : ''}
+    ${pos.at && live.total == null ? `<p class="muted" style="font-size:.8rem">الكاش مكتوب ${dtm(pos.at)}. حدّثه قبل ما تعتمد على الرقم.</p>` : ''}
     ${unknown || noCost ? `<p class="alert">الرقم أقل من الحقيقة: ${[unknown && `${unknown} صنف عدده مش مسجّل`, noCost && `${noCost} صنف بدون كلفة`].filter(Boolean).join('، و')}.</p>` : ''}</details>`;
   box.querySelector('form').addEventListener('submit', async e => {
-    const f = e.target, v = k => (f[k].value.trim() === '' ? null : parseJOD(f[k].value)), cap = v('cap'), cash = v('cash'), dues = v('dues');
+    const f = e.target, v = k => (f[k].value.trim() === '' ? null : parseJOD(f[k].value)), cap = v('cap'), cash = live.total != null ? live.total : v('cash'), dues = v('dues');
     if (cap === null || cash === null) { toast('اكتب المبلغين بالدينار', true); return; }
     const next = { ...SHOP, position: { capitalFils: cap, cashFils: cash, duesFils: dues || 0, at: nowISO() } };
     await db.putMany([{ store: 'meta', value: { key: 'shop', value: next } }]); SHOP = next; await positionCard(box); box.querySelector('details').open = true;
@@ -3241,7 +3383,7 @@ function countSections(list = S.products.filter(canCount)) {
 const EVENT_NAME = {
   linked: '🔗 مصروف انضاف للمخزون',
   draft_clear: '🗑️ مسح إدخال قبل الحفظ', baseline: '📌 نقطة بداية للجرد',
-  pack_open: '🚬 فتح باكيت للفرط', pack_unopen: 'إلغاء فتح باكيت', shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', sale_edit: '✏️ تعديل فاتورة بيع', purchase_edit: '✏️ تعديل مشتريات', shift_edit: '✏️ تعديل جرد شفت', expense_void: 'إلغاء مصروف', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
+  pack_open: '🚬 فتح باكيت للفرط', pack_unopen: 'إلغاء فتح باكيت', shift_open: '🟢 فتح شفت', shift_close: '🔴 سكّر شفت', shift_settle: '✅ محاسبة شفت', user_flag: 'إعداد حساب', purchase_void: 'إلغاء مشتريات', sale_edit: '✏️ تعديل فاتورة بيع', purchase_edit: '✏️ تعديل مشتريات', shift_edit: '✏️ تعديل جرد شفت', expense_void: 'إلغاء مصروف', expense_edit: '✏️ تعديل مصروف', transfer: '💱 حوالة', transfer_edit: '✏️ تعديل حوالة', transfer_void: 'إلغاء حوالة', box_set: '💰 أرقام الكاش والبنك', login: 'دخول', void: '❌ إلغاء فاتورة', gift: '🎁 هدية', price_override: 'تعديل سعر بالبيع',
   credit_sale: 'بيع بالدين', collection: 'تحصيل دين', purchase: '🛒 مشتريات', expense: '🧾 مصروف', stock_count: '📦 جرد',
   product_edit: '✏️ تعديل صنف', product_add: '➕ صنف جديد', barcode_link: '🏷️ ربط باركود', restore_from_log: '♻️ استرجاع من السجل', item_join: '🔗 دمج صنفين',
   legacy_import: '📥 أرقام الأيام الأولى', shop_settings: '⚙️ إعدادات المحل', category_edit: '🗂️ تعديل قسم', category_move: '🗂️ نقل أصناف', user_add: 'حساب جديد', user_pin_change: 'تغيير رقم سري',
@@ -3263,6 +3405,10 @@ function eventText(e) {
     case 'expense': return `${fmt(d.amountFils)} ${EXPENSE_KINDS.find(k => k[0] === d.kind)?.[1] ?? ''}`;
     case 'void': return `فاتورة ${d.no ?? ''} بقيمة ${fmt(d.totalFils)}: ${esc(d.reason ?? '')}`;
     case 'sale_edit': case 'purchase_edit': return `${d.no ? `فاتورة ${d.no}` : esc(d.supplier || '')} ${(d.diff || []).map(esc).join('، ')} · المجموع ${fmt(d.before)} ← ${fmt(d.after)}`;
+    case 'expense_edit': case 'transfer_edit': return (d.diff || []).map(esc).join('، ');
+    case 'expense_void': return d.amountFils != null ? `${fmt(d.amountFils)} ${EXPENSE_KINDS.find(k => k[0] === d.kind)?.[1] ?? ''}` : '';
+    case 'transfer': case 'transfer_void': return `${d.person ? esc(d.person) + ' · ' : ''}${transferTxt(d)}`;
+    case 'box_set': return `كاش برّا الدرج ${fmt(d.safeFils)} · كليك ${fmt(d.bankFils)}`;
     case 'shift_edit': return `شفت ${esc(d.name)}: ${(d.diff || []).map(esc).join('، ')}`;
     case 'gift': return fmt(d.value ?? 0);
     case 'shift_open': return `فكة ${fmt(d.openingFils ?? 0)}`;
