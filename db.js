@@ -9,7 +9,7 @@ export const STORES = {
   products: 'sku',
   users: 'id',
   shifts: 'id',
-  sales: 'id',          // append-only, never edited
+  sales: 'id',          // changed only through editInvoice, which keeps what it was
   voids: 'id',          // reversal records pointing at a sale
   customers: 'id',      // people allowed to buy on credit
   collections: 'id',    // credit payments collected
@@ -214,7 +214,14 @@ export async function queueEverything() {
 // When a record last changed. Untouched starting items count as oldest of all.
 export const SEED_TIME = '2000-01-01T00:00:00.000Z';
 export const isSeedCopy = v => v?.updatedAt === SEED_TIME;
-const stamp = v => v?.updatedAt || v?.voidedAt || v?.closedAt || v?.at || v?.openedAt || '';
+const stamp = v => [v?.updatedAt, v?.voidedAt, v?.closedAt, v?.at, v?.openedAt].reduce((a, t) => (t && t > a ? t : a), '');
+// One phone closed the shift while the owner corrected its start on another: keep both.
+export function mergeShift(a, b) {
+  const c = a.closedAt ? a : b, o = a.closedAt ? b : a;
+  if (!(o.openingEdit > (c.openingEdit || ''))) return c;
+  const d = o.openingFils - c.openingFils;
+  return { ...c, openingFils: o.openingFils, openingEdit: o.openingEdit, edits: o.edits, expectedFils: c.expectedFils + d, diffFils: c.diffFils - d, totals: { ...c.totals, expectedCash: c.expectedFils + d }, updatedAt: stamp(o) > stamp(c) ? stamp(o) : stamp(c) };
+}
 
 // Records that came from the cloud. The newer copy wins: a record with a change still waiting to go up,
 // or a local copy changed later than the cloud's, is kept (and sent up again so the cloud gets it too).
@@ -242,6 +249,12 @@ export async function applyRemote(rows) {
             return;
           }
           if (mine && JSON.stringify(mine) === JSON.stringify(value)) return; // already here
+          if (mine && store === 'shifts' && !mine.closedAt !== !value.closedAt) {
+            const both = mergeShift(mine, value);
+            if (!same(both, mine)) { tx.objectStore(store).put(both); applied++; }
+            if (!same(both, value)) { ob.put(waiting(store, k)); requeued++; }
+            return;
+          }
           if (mine && !isSeedCopy(mine) && stamp(mine) > stamp(value)) { ob.put(waiting(store, k)); requeued++; return; }
           tx.objectStore(store).put(value); applied++;
         };
