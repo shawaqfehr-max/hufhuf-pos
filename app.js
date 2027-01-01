@@ -51,7 +51,7 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
     return (c === 'x' ? r : (r & 3) | 8).toString(16);
   }));
 const nowISO = () => new Date().toISOString();
-const APP_V = 45; // same number as VERSION in sw.js
+const APP_V = 46; // same number as VERSION in sw.js
 // Unfinished entry (a purchase, a stock count) is kept on this phone until it is saved.
 const keep = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* private mode */ } };
 // A field comes back only while what was saved under it has not changed since, so an old draft never covers a newer price.
@@ -580,7 +580,7 @@ function renderTopbar() {
     <span class="cloud" id="cloud-ind" hidden></span>
     <span class="spacer"></span>
     ${S.shift ? `<button data-act="sales">الفواتير</button><button data-act="shift">الشفت</button>`
-      : '<button data-act="openShift" class="btn-primary">فتح شفت</button>'}
+      : '<button data-act="openShift" class="btn-primary">فتح شفت</button><button data-act="sales">الفواتير</button>'}
     ${boss() ? `<button data-act="coffee" title="أداء القهوة">☕<span class="lbl">القهوة</span></button>` : ''}
     <button data-act="money" title="مشتريات ومصاريف">💸<span class="lbl">مصاريف</span></button>
     <button data-act="admin" aria-label="الإعدادات">${ICON_SETTINGS}<span class="lbl">الإعدادات</span></button>
@@ -846,7 +846,7 @@ const actions = {
   clear: async () => { if (await confirmModal('تفريغ الطلب', 'بدك تمسح كل الأصناف من الطلب؟', 'تفريغ', true)) { S.cart = []; renderCart(); } },
   toggleCart: () => { S.cartOpen = !S.cartOpen; renderCart(); },
   pay: async () => { if (await needShift()) openPayment(); },
-  sales: () => openSales(),
+  sales: () => (S.shift ? openSales() : openFind()),
   shift: () => openShift(),
   openShift: () => openShiftModal(),
   money: () => openMoney(),
@@ -1521,6 +1521,80 @@ async function editShiftCounts(id, after) {
 }
 
 /* ---------- sales list + void ---------- */
+/* ---------- finding an invoice ----------
+   Sales and purchases of every day, by item, dates, whose shift, or amount. The owner sees all of them, staff only their own.
+   The owner's search goes through every word: notes, customers, reasons, names, and also expenses, transfers, debts and shifts. */
+async function openFind() {
+  let sales = [], buys = [], others = [], saleIds = new Set(), voids = new Map(), left = new Map(), shifts = new Map(), max = 60;
+  const load = async () => {
+    const [s, v, b, sh, mv, ex, co] = await Promise.all(['sales', 'voids', 'purchases', 'shifts', 'stock_moves', 'expenses', 'collections'].map(k => db.all(k)));
+    const mine = boss() ? null : await ownShiftIds(), may = r => !mine || mine.has(r.shiftId) || (byMe(r) && (!S.user.askName || !r.shiftId || r.shiftId === S.shift?.id));
+    shifts = new Map(sh.map(x => [x.id, x])); voids = new Map(v.map(x => [x.saleId, x])); left = leftAfter(mv); sales = s.filter(may); buys = b.filter(may); saleIds = new Set(s.map(x => x.id));
+    others = !boss() ? [] : [...ex.map(r => ({ ...r, _k: 'exp', _t: `🧾 ${r.kindName}`, _a: [r.amountFils] })), ...co.map(r => (isTransfer(r) ? { ...r, _k: 'tr', _t: `💱 ${r.customerName}`, _a: [Math.abs(r.was?.fils ?? r.fils), Math.abs(r.was?.cliqFils ?? r.cliqFils)] } : { ...r, _k: 'col', _t: `💵 تحصيل دين: ${r.customerName}`, _a: [r.fils] })),
+      ...sh.map(r => ({ id: r.id, at: r.openedAt, shiftId: r.id, userName: r.userName, edits: r.edits, note: [r.note, r.settled?.note].filter(Boolean).join(' · ') || null, _k: 'shift', _t: `🗓️ شفت ${r.userName}`, _a: r.countedFils != null ? [r.countedFils] : [] }))];
+  };
+  const isSale = r => saleIds.has(r.id);
+  // Every word kept with a record, for the owner's search.
+  const words = r => [r._t, r.note, r.customerName, r.person, r.supplier, r.invoiceNo, r.userName, r.kindName, r.voidedByName, r.approvedBy?.name, voids.get(r.id)?.reason, voids.get(r.id)?.userName, METHOD_NAME[r.method], ...(r.lines || []).flatMap(l => [l.name, l.note]), ...(r.edits || []).flatMap(e => [e.by, ...(e.diff || [])])].filter(Boolean).join(' ');
+  const whose = r => shifts.get(r.shiftId)?.userName || r.userName || '';
+  await load();
+  const names = [...new Set([...sales, ...buys].map(whose).filter(Boolean))].sort();
+  const back = openModal(`<h2>🔍 بحث بالفواتير ${closeBtn}</h2><form id="ff">
+      <div class="seg" id="ft"><button type="button" data-t="sale" aria-pressed="true">🧾 بيع</button><button type="button" data-t="buy" aria-pressed="false">🛒 مشتريات</button>${boss() ? '<button type="button" data-t="all" aria-pressed="false">🔎 كل شي</button>' : ''}</div>
+      <label>${boss() ? 'أي كلمة: صنف، باركود، ملاحظة، زبون، سبب إلغاء، #رقم الفاتورة' : 'الصنف أو الباركود (أو رقم الفاتورة، مثلاً #13)'}</label><input type="search" name="q" autocomplete="off">
+      <div class="seg" id="fd" style="margin:10px 0 0"><button type="button" data-d="0">اليوم</button><button type="button" data-d="1">امبارح</button><button type="button" data-d="6">آخر 7 أيام</button><button type="button" data-d="">كل الأيام</button></div>
+      <div class="row"><div><label>من تاريخ</label><input type="date" name="from"></div><div><label>لتاريخ</label><input type="date" name="to"></div></div>
+      ${names.length > 1 ? `<label>صاحب الشفت</label><select name="who"><option value="">الكل</option>${names.map(n => `<option>${esc(n)}</option>`).join('')}</select>` : ''}
+      <div class="row"><div><label>المبلغ (دينار)</label><input name="a" inputmode="decimal" class="num" autocomplete="off"></div><div><label>لحد (اختياري)</label><input name="b" inputmode="decimal" class="num" autocomplete="off"></div></div>
+    </form><p class="warn" id="fw" hidden></p><div id="fs"></div><div class="list" id="fl"></div><button type="button" id="fm" style="width:100%" hidden>وريني كمان</button>`, (m, b0) => {
+    const f = m.querySelector('#ff'), el = k => f.elements[k]; let type = 'sale';
+    const draw = () => {
+      const q = el('q').value.trim(), no = q.match(/^#\s*([\d٠-٩]+)$/), from = el('from').value, to = el('to').value, who_ = el('who')?.value || '', w = m.querySelector('#fw');
+      const amt = k => { const v = el(k).value.trim(); return v ? parseJOD(v) : undefined; }, a = amt('a'), b = amt('b');
+      const wrong = a === null || b === null ? 'المبلغ مش رقم صحيح، مثلاً 2.500' : from && to && from > to ? 'تاريخ البداية بعد تاريخ النهاية' : a != null && b != null && a > b ? 'المبلغ الأول أكبر من الثاني' : '';
+      w.hidden = !wrong; w.textContent = wrong; if (wrong) { m.querySelector('#fs').innerHTML = m.querySelector('#fl').innerHTML = ''; m.querySelector('#fm').hidden = true; return; }
+      const skus = q && !no ? new Set(findItems(S.products, q, p => p.name, p => hasCode(p, q)).map(p => p.sku)) : null, hit = l => skus && (skus.has(l.sku) || findItems([l], q, x => x.name || '').length > 0);
+      const nq = norm(q).split(' ').map(x => (x.length > 4 ? x.replace(/^(ال|لل)/, '') : x)), any = r => { if (!boss() || !q || no) return false; const t = norm(words(r)); return nq.every(x => t.includes(x)); }; // every word, with or without "ال"
+      const num = no && Number(no[1].replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+      const fits = t => (a == null ? b == null || t <= b : b == null ? t === a : t >= a && t <= b);
+      const rows = (type === 'sale' ? sales : type === 'buy' ? buys : [...sales, ...buys, ...others]).filter(r => { const d = dayOf(r.at);
+        return (!from || d >= from) && (!to || d <= to) && (!who_ || whose(r) === who_) && (!no || Number(isSale(r) ? r.no : r.invoiceNo) === num) && (!skus || (r.lines || []).some(hit) || any(r))
+          && ((a == null && b == null) || (r._a || [r.totalFils]).some(fits)); }).sort((x, y) => y.at.localeCompare(x.at));
+      const dead = r => (isSale(r) ? voids.has(r.id) : Boolean(r.voidedAt)), live = rows.filter(r => !dead(r)), sum = type === 'all' ? null : live.reduce((t, r) => t + r.totalFils, 0);
+      const lines = skus && type !== 'all' ? live.flatMap(r => r.lines.filter(hit)) : [], qty = lines.reduce((t, l) => t + l.qty * (type === 'sale' ? perLine(l) : 1), 0), worth = lines.reduce((t, l) => t + (type === 'sale' ? l.qty * l.unitFils : l.totalFils), 0);
+      m.querySelector('#fs').innerHTML = `<div class="kv" style="margin-top:10px"><span><b>${live.length} ${type === 'all' ? 'نتيجة' : 'فاتورة'}</b>${rows.length > live.length ? ` <span class="muted">(+${rows.length - live.length} ملغية)</span>` : ''}</span><span class="num"><b>${sum != null ? fmt(sum) : ''}</b></span>${lines.length ? `<span>${type === 'sale' ? 'انباع' : 'انشرى'} من "${esc(q)}": ${qtyFmt(+qty.toFixed(3))}</span><span class="num">${fmt(worth)}</span>` : ''}</div>`;
+      const line = (r, l) => { const t = `${qtyFmt(l.qty)}× ${esc(l.name)}${l.note ? ` (${esc(l.note)})` : ''}${!isSale(r) ? ` <span class="num">${fmt(l.totalFils)}</span>` : dead(r) ? '' : leftTxt(r, l, left)}`; return hit(l) ? `<b>${t}</b>` : t; };
+      const noteHTML = r => (r.note ? `<div style="font-size:.85rem">📝 ${esc(r.note)}</div>` : '');
+      m.querySelector('#fl').innerHTML = rows.slice(0, max).map(r => { const s = shifts.get(r.shiftId), v = voids.get(r.id), can = !r.legacy && (boss() || (s && !s.closedAt)), sl = isSale(r);
+        if (r._k) return `<div class="item ${dead(r) ? 'void' : ''}"><div class="row"><b>${esc(r._t)}</b><span class="muted">${r.legacy ? dayOf(r.at) : dtm(r.at)}</span><b class="num" style="text-align:end">${r._k === 'tr' || !r._a.length ? '' : fmt(r._a[0])}</b></div>${r._k === 'tr' && !dead(r) ? `<div style="font-size:.85rem">${transferTxt(r)}</div>` : ''}${noteHTML(r)}
+          <div class="muted" style="font-size:.8rem">${r.paidFrom ? `${PAID_NAME[r.paidFrom]} · ` : ''}${esc(r.userName || '')}${editedTag(r)}</div>${dead(r) ? `<div class="warn">ملغي (${esc(r.voidedByName || '')})</div>` : ''}
+          <div class="row" style="margin-top:6px">${['exp', 'tr'].includes(r._k) ? `<button type="button" data-mo="${r._k}" data-id="${r.id}">افتحها</button>` : ''}${s ? `<button type="button" data-sh="${s.id}">🗓️ افتح الشفت</button>` : ''}</div></div>`;
+        return `<div class="item ${dead(r) ? 'void' : ''}"><div class="row"><b>${sl ? (r.no ? `#${r.no}` : 'قبل السستم') : `🛒 ${esc(r.supplier || 'مشتريات')}`}</b><span class="muted">${r.legacy ? dayOf(r.at) : dtm(r.at)}</span><b class="num" style="text-align:end">${fmt(r.totalFils)}</b></div>
+          <div style="font-size:.85rem">${r.lines.map(l => line(r, l)).join('، ')}</div>${noteHTML(r)}
+          <div class="muted" style="font-size:.8rem">${sl ? METHOD_NAME[r.method] || '' : PAID_NAME[r.paidFrom] || ''}${r.customerName ? ` · ${esc(r.customerName)}` : ''} · ${esc(r.userName || '')}${s && s.userName !== r.userName ? ` · شفت ${esc(s.userName)}` : ''}${editedTag(r)}</div>
+          ${dead(r) ? `<div class="warn">ملغية${v ? `: ${esc(v.reason)} (${esc(v.userName)})` : ` (${esc(r.voidedByName || '')})`}</div>` : ''}
+          <div class="row" style="margin-top:6px">${can && !dead(r) ? `<button type="button" data-ed="${r.id}" data-sale="${sl ? 1 : ''}">✏️ تعديل أو إلغاء</button>` : ''}${sl && r.kind === 'sale' && !r.legacy && !dead(r) ? `<button type="button" data-wa="${r.id}">وصل واتساب</button>` : ''}${s && seesShift(s) ? `<button type="button" data-sh="${s.id}">🗓️ افتح الشفت</button>` : ''}</div></div>`; }).join('') || '<p class="muted">ما في فواتير بهالبحث. جرّب كلمة أقصر أو وسّع التاريخ.</p>';
+      m.querySelector('#fm').hidden = rows.length <= max;
+    };
+    const fresh = () => { max = 60; draw(); }, again = async () => { await load(); draw(); };
+    f.addEventListener('submit', e => e.preventDefault()); f.addEventListener('input', fresh); f.addEventListener('change', fresh);
+    b0._onScan = code => { el('q').value = code; fresh(); };
+    m.querySelector('#ft').addEventListener('click', e => { const b = e.target.closest('[data-t]'); if (!b) return; type = b.dataset.t; m.querySelectorAll('#ft [data-t]').forEach(x => x.setAttribute('aria-pressed', x === b)); fresh(); });
+    m.querySelector('#fd').addEventListener('click', e => { const b = e.target.closest('[data-d]'); if (!b) return; const n = b.dataset.d, day = k => dayOf(new Date(Date.now() - k * 864e5).toISOString());
+      el('from').value = n === '' ? '' : day(Number(n)); el('to').value = n === '' ? '' : day(n === '1' ? 1 : 0); fresh(); });
+    m.querySelector('#fm').onclick = () => { max += 60; draw(); };
+    m.querySelector('#fl').addEventListener('click', e => {
+      const d = e.target.closest('[data-ed]'), wa = e.target.closest('[data-wa]'), sh = e.target.closest('[data-sh]'), mo = e.target.closest('[data-mo]');
+      if (mo) moneyDetail(mo.dataset.mo, mo.dataset.id, again);
+      if (d) { if (d.dataset.sale) editInvoice('sale', d.dataset.ed, again); else moneyDetail('buy', d.dataset.ed, again); }
+      if (wa) sendReceipt(sales.find(s => s.id === wa.dataset.wa));
+      if (sh) shiftDetail(sh.dataset.sh, again);
+    });
+    draw();
+  });
+  return back;
+}
+
 async function openSales() {
   let [sales, voids, moves] = await Promise.all([db.byIndex('sales', 'shiftId', S.shift.id), db.byIndex('voids', 'shiftId', S.shift.id), db.all('stock_moves')]);
   const left = leftAfter(moves);
@@ -1528,6 +1602,7 @@ async function openSales() {
   if (!seesShift(S.shift)) sales = sales.filter(byMe); // helping in someone else's shift: own invoices only
   sales.sort((a, b) => b.at.localeCompare(a.at));
   const back = openModal(`<h2>فواتير الشفت ${closeBtn}</h2>
+    <button type="button" id="find" class="btn-big" style="width:100%">🔍 بحث بكل الفواتير</button>
     <div class="list">${sales.length ? sales.map(s => {
       const v = voided.get(s.id);
       return `<div class="item ${v ? 'void' : ''}">
@@ -1538,6 +1613,7 @@ async function openSales() {
           <button data-edit="${s.id}">✏️ تعديل</button><button class="btn-bad" data-void="${s.id}">إلغاء</button></div>`}
       </div>`;
     }).join('') : '<p class="muted">لسا ما في فواتير بهذا الشفت</p>'}</div>`, m => {
+    m.querySelector('#find').onclick = () => { closeModal(back); openFind(); };
     m.addEventListener('click', async e => {
       const wa = e.target.closest('[data-wa]');
       if (wa) { sendReceipt(sales.find(s => s.id === wa.dataset.wa)); return; }
